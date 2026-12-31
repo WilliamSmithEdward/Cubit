@@ -7,7 +7,10 @@ use crate::dpi::{init_dpi_awareness, precise_sleep};
 use crate::input::InputController;
 use crate::introspect::events::EventMonitor;
 use crate::introspect::forensics::ProcessForensicsTracker;
-use crate::introspect::ocr::{find_ocr_text_rect, recognize_frame};
+use crate::introspect::ocr::{
+    OcrFrameCache, find_ocr_text_rect, format_ocr_diff, recognize_frame,
+    recognize_frame_incremental,
+};
 use crate::introspect::resolve_observe_target;
 use crate::introspect::uia::{
     ElementInspection, UiaClient, UiaPatternAction, UiaQueryOptions, ax_tree_signature,
@@ -53,6 +56,8 @@ pub struct CubitEngine {
     last_ax: Mutex<Option<AxTreeSnapshot>>,
     last_ax_sig: AtomicU64,
     last_workspace_ax: Mutex<HashMap<u64, (WindowInfo, AxTreeSnapshot)>>,
+    last_ocr_lines: Mutex<HashMap<u64, Vec<String>>>,
+    last_ocr_cache: Mutex<HashMap<u64, OcrFrameCache>>,
     no_op_streak: AtomicU32,
     self_elevated: bool,
 }
@@ -72,6 +77,8 @@ impl CubitEngine {
             last_ax: Mutex::new(None),
             last_ax_sig: AtomicU64::new(0),
             last_workspace_ax: Mutex::new(HashMap::new()),
+            last_ocr_lines: Mutex::new(HashMap::new()),
+            last_ocr_cache: Mutex::new(HashMap::new()),
             no_op_streak: AtomicU32::new(0),
             self_elevated: is_current_process_elevated(),
         }
@@ -334,8 +341,29 @@ impl CubitEngine {
 
     /// Deep, parallel multi-modal screen introspection:
     /// runs GPU screen capture and cached MTA UIA concurrently, adds optional SoM/grid overlays,
-    /// fast BGRA->JPEG/PNG encoding, native OCR (or automatic fallback), and anti-stall diagnostics.
+    /// fast BGRA->JPEG/PNG encoding, native OCR (with reading-order stitching, ROI crop, and
+    /// incremental diff), auto-occluded PrintWindow fallback, and anti-stall diagnostics.
     pub fn observe(&self, opts: &ObserveOptions) -> Result<ObserveResult> {
+        self.observe_inner(opts, None, false)
+    }
+
+    fn is_window_occluded_center(target_hwnd: u64, rect: Rect) -> bool {
+        if target_hwnd == 0 || rect.is_empty() {
+            return false;
+        }
+        let center = rect.center();
+        match crate::introspect::windows::fast_top_window_hwnd_pid_at_point(center) {
+            Some((top_hwnd, _)) => top_hwnd != target_hwnd,
+            None => false,
+        }
+    }
+
+    fn observe_inner(
+        &self,
+        opts: &ObserveOptions,
+        prefetched_frame: Option<(RawFrame, u64)>,
+        prefetched_is_ocr_crop: bool,
+    ) -> Result<ObserveResult> {
         let total_start = Instant::now();
         let mut timing = TimingBreakdown::default();
         let mut diagnostics = Diagnostics {
@@ -388,16 +416,47 @@ impl CubitEngine {
             ));
         }
 
+        // Auto-detect occluded target windows when explicitly targeting a specific window so agents
+        // never accidentally OCR or inspect an unrelated window covering their target!
+        let explicit_window_target = matches!(
+            opts.target,
+            ObserveTarget::WindowHwnd { .. }
+                | ObserveTarget::WindowTitle { .. }
+                | ObserveTarget::ProcessName { .. }
+        );
+        let use_occluded_capture = target_hwnd != 0
+            && target_responsive
+            && (opts.capture_occluded_window
+                || (explicit_window_target && Self::is_window_occluded_center(target_hwnd, capture_rect)));
+
+        let dxgi_direct_ocr_roi = if !use_occluded_capture && !opts.include_image && prefetched_frame.is_none() {
+            opts.ocr_crop.and_then(|rel| {
+                if rel.is_empty() {
+                    return None;
+                }
+                capture_rect.intersect(Rect::new(
+                    capture_rect.x + rel.x.max(0),
+                    capture_rect.y + rel.y.max(0),
+                    rel.width,
+                    rel.height,
+                ))
+            })
+        } else {
+            None
+        };
+
+        let mut prefetched_opt = prefetched_frame;
         let (cap_res, cap_us, uia_res, uia_us) = thread::scope(|s| {
-            let cap_handle = if need_pixels {
+            let cap_handle = if need_pixels && prefetched_opt.is_none() {
                 Some(s.spawn(|| {
                     let t0 = Instant::now();
                     // Never invoke PrintWindow (WM_PRINT) on an unresponsive UI thread; fall back to DWM/DXGI capture_rect!
-                    let r = if opts.capture_occluded_window && target_hwnd != 0 && target_responsive {
+                    let r = if use_occluded_capture {
                         self.capture
                             .capture_window_occluded(target_hwnd, capture_rect)
                     } else {
-                        self.capture.capture_rect(capture_rect)
+                        self.capture
+                            .capture_rect(dxgi_direct_ocr_roi.unwrap_or(capture_rect))
                     };
                     (r, elapsed_us(t0))
                 }))
@@ -547,17 +606,21 @@ impl CubitEngine {
             (cap_res, cap_us, uia_res, uia_us)
         });
 
-        timing.capture_us = cap_us;
+        let (mut raw_frame, final_cap_us): (Option<RawFrame>, u64) =
+            if let Some((pf, pf_us)) = prefetched_opt.take() {
+                (Some(pf), pf_us)
+            } else {
+                match cap_res {
+                    Some(Ok(f)) => (Some(f), cap_us),
+                    Some(Err(e)) => {
+                        diagnostics.warnings.push(format!("Screen capture error: {e}"));
+                        (None, cap_us)
+                    }
+                    None => (None, cap_us),
+                }
+            };
+        timing.capture_us = final_cap_us;
         timing.uia_us = uia_us;
-
-        let mut raw_frame: Option<RawFrame> = match cap_res {
-            Some(Ok(f)) => Some(f),
-            Some(Err(e)) => {
-                diagnostics.warnings.push(format!("Screen capture error: {e}"));
-                None
-            }
-            None => None,
-        };
 
         let (ax_snapshot, introspect_backend): (Option<AxTreeSnapshot>, Option<String>) =
             match uia_res {
@@ -602,11 +665,28 @@ impl CubitEngine {
                 || diagnostics.target_window_hung
                 || (opts.include_uia && actionable_count < 3));
 
+        let already_cropped_for_ocr = prefetched_is_ocr_crop || dxgi_direct_ocr_roi.is_some();
         let ocr = if (opts.include_ocr || trigger_auto_ocr) && raw_frame.is_some() {
             let t0 = Instant::now();
             let frame_ref = raw_frame.as_ref().unwrap();
-            match recognize_frame(frame_ref) {
-                Ok(res) => {
+            let cropped_holder = if already_cropped_for_ocr {
+                None
+            } else {
+                opts.ocr_crop.and_then(|rel| {
+                    let abs_crop = Rect::new(
+                        frame_ref.rect.x + rel.x.max(0),
+                        frame_ref.rect.y + rel.y.max(0),
+                        rel.width,
+                        rel.height,
+                    );
+                    frame_ref.crop(abs_crop)
+                })
+            };
+            let ocr_target_frame = cropped_holder.as_ref().unwrap_or(frame_ref);
+            let prev_cache = self.last_ocr_cache.lock().get(&target_hwnd).cloned();
+            match recognize_frame_incremental(ocr_target_frame, prev_cache.as_ref()) {
+                Ok((res, new_cache)) => {
+                    self.last_ocr_cache.lock().insert(target_hwnd, new_cache);
                     timing.ocr_us = elapsed_us(t0);
                     if trigger_auto_ocr {
                         diagnostics.auto_ocr_triggered = true;
@@ -621,6 +701,21 @@ impl CubitEngine {
                     None
                 }
             }
+        } else {
+            None
+        };
+
+        let ocr_diff_text = if let Some(ref o) = ocr {
+            let cur_lines: Vec<String> = o.lines.iter().map(|l| l.text.clone()).collect();
+            let mut ocr_map = self.last_ocr_lines.lock();
+            let diff_opt = if opts.ocr_diff {
+                let prev = ocr_map.get(&target_hwnd).map(|v| v.as_slice()).unwrap_or(&[]);
+                Some(format_ocr_diff(prev, &cur_lines))
+            } else {
+                None
+            };
+            ocr_map.insert(target_hwnd, cur_lines);
+            diff_opt
         } else {
             None
         };
@@ -763,6 +858,7 @@ impl CubitEngine {
             ax_compact,
             ax_tree: ax_tree_out,
             ocr,
+            ocr_diff_text,
             events,
             image: encoded_image,
             diagnostics,
@@ -1276,6 +1372,13 @@ impl CubitEngine {
     fn resolve_ref_hwnd(&self, ref_id: &str) -> Result<u64> {
         if let Some(fast_res) = self.win32_fast.resolve_ref_latest_checked(ref_id) {
             return Ok(fast_res?.hwnd);
+        }
+        // Sub-microsecond in-RAM lookup avoids 3 cross-process COM RPCs before every pattern call.
+        if let Some(hwnd) = self.uia.lookup_ref_hwnd_cached(ref_id) {
+            if hwnd != 0 {
+                return Ok(hwnd);
+            }
+            return Ok(get_foreground_window().map(|w| w.hwnd).unwrap_or(0));
         }
         if let Ok(r) = self.uia.resolve_ref(ref_id, 500) {
             if r.hwnd != 0 {
@@ -1983,29 +2086,190 @@ impl CubitEngine {
         }
     }
 
+    /// Zero-allocation ROI-scoped occluded-window smart settlement:
+    /// Polls our cached `CreateDIBSection` via `PrintWindow` and hashes ONLY `roi_rel` in-place
+    /// (ignoring ticking clocks, input carets, or button animations outside the content viewport).
+    /// Adaptive sleep cadence avoids starving the target UI thread, and once settled we materialize
+    /// ONLY the needed pixels directly from the already-hot DIBSection without calling `PrintWindow` again.
+    fn wait_until_settled_occluded(
+        &self,
+        hwnd: u64,
+        rect: Rect,
+        roi_rel: Option<Rect>,
+        extract_only_roi: bool,
+        pre_hash: u64,
+        opts: &SettleOptions,
+    ) -> (bool, bool, Option<u64>, u64, Option<(RawFrame, u64)>) {
+        if !opts.enabled {
+            return (true, false, None, 0, None);
+        }
+        let start = Instant::now();
+        let first_change_deadline =
+            start + Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 5000));
+        let hard_deadline = start + Duration::from_millis(opts.max_wait_ms.clamp(40, 10_000));
+        let quiet_dur = Duration::from_millis(opts.quiet_ms.clamp(15, 1000));
+
+        let mut observed_change = false;
+        let mut first_change_us: Option<u64> = None;
+        let mut last_activity = start;
+        let mut last_hash = pre_hash;
+        let mut last_cap_us = 0u64;
+        let mut have_polled = false;
+
+        let materialize = |cap_us: u64, polled: bool| -> Option<(RawFrame, u64)> {
+            if !polled {
+                return None;
+            }
+            let sub = if extract_only_roi { roi_rel } else { None };
+            self.capture
+                .extract_cached_occluded_frame(rect, sub)
+                .map(|f| (f, cap_us))
+        };
+
+        loop {
+            let now = Instant::now();
+            if now >= hard_deadline {
+                return (
+                    false,
+                    observed_change,
+                    first_change_us,
+                    elapsed_us(start),
+                    materialize(last_cap_us, have_polled),
+                );
+            }
+            if !observed_change && now >= first_change_deadline {
+                return (
+                    true,
+                    false,
+                    None,
+                    elapsed_us(start),
+                    materialize(last_cap_us, have_polled),
+                );
+            }
+            if observed_change && now.duration_since(last_activity) >= quiet_dur {
+                return (
+                    true,
+                    true,
+                    first_change_us,
+                    elapsed_us(start),
+                    materialize(last_cap_us, have_polled),
+                );
+            }
+
+            let t0 = Instant::now();
+            if let Ok(h) = self.capture.poll_window_occluded_hash(hwnd, rect, roi_rel) {
+                last_cap_us = elapsed_us(t0);
+                have_polled = true;
+                if last_hash != 0 && h != last_hash {
+                    if !observed_change {
+                        observed_change = true;
+                        first_change_us = Some(elapsed_us(start));
+                    }
+                    last_activity = Instant::now();
+                }
+                last_hash = h;
+            }
+
+            // Adaptive cadence: give the target app's compositor >=50% headroom so PrintWindow
+            // polling never starves its network/render loop, and time the final verification poll
+            // so it completes right as `quiet_dur` elapses rather than overshooting by a full VSync.
+            let cap_ms = (last_cap_us / 1000).clamp(14, 32);
+            let mut adaptive_ms = cap_ms.min(quiet_dur.as_millis().max(12) as u64);
+            if observed_change {
+                let rem_quiet = quiet_dur
+                    .saturating_sub(Instant::now().duration_since(last_activity))
+                    .as_millis() as u64;
+                if rem_quiet == 0 {
+                    continue;
+                }
+                let lead_sleep = rem_quiet.saturating_sub(cap_ms / 2);
+                if lead_sleep == 0 {
+                    continue;
+                }
+                adaptive_ms = adaptive_ms.min(lead_sleep.max(4));
+            }
+            precise_sleep(Duration::from_millis(adaptive_ms));
+        }
+    }
+
     /// Flagship compound primitive:
-    /// Act (1..N actions) -> Event-Driven Smart Settlement -> Parallel Deep Observe -> Stall Detection,
+    /// Act (1..N actions) -> Event-Driven Smart Settlement (ROI-scoped DXGI or Occluded PrintWindow) ->
+    /// Parallel Deep Observe (reusing settled occluded DIB pixels!) -> Stall Detection,
     /// all in ONE atomic round-trip!
     pub fn step(&self, req: &StepRequest) -> Result<StepResult> {
         let total_start = Instant::now();
 
         let pre_event_seq = self.events.current_seq();
-        let pre_hash = self.capture.last_frame_hash();
         let pre_fg = get_foreground_window().map(|w| w.hwnd).unwrap_or(0);
         let pre_ax_sig = self.last_ax_sig.load(Ordering::Relaxed);
 
-        // Drain any stale DXGI present before injecting actions so settlement tracks ONLY post-action changes.
-        let settle_region = resolve_observe_target(&req.observe.target, &self.uia)
-            .ok()
-            .map(|r| r.capture_rect);
-        let _ = self.capture.poll_change(settle_region, 0);
+        let resolved_target = resolve_observe_target(&req.observe.target, &self.uia).ok();
+        let window_rect = resolved_target.as_ref().map(|r| r.capture_rect);
+        // Scope settlement strictly to `ocr_crop` when provided (for BOTH DXGI and occluded PrintWindow)
+        // so ticking clocks, status bars, or button fades outside the content viewport never cause false wakes!
+        let settle_region = match (window_rect, req.observe.ocr_crop) {
+            (Some(wr), Some(rel)) if !rel.is_empty() => Some(Rect::new(
+                wr.x + rel.x.max(0),
+                wr.y + rel.y.max(0),
+                rel.width.min(wr.width.saturating_sub(rel.x.max(0))).max(1),
+                rel.height.min(wr.height.saturating_sub(rel.y.max(0))).max(1),
+            )),
+            (wr, _) => wr,
+        };
+        let target_hwnd = resolved_target.as_ref().map(|r| r.target_hwnd).unwrap_or(0);
+        let explicit_win = matches!(
+            req.observe.target,
+            ObserveTarget::WindowHwnd { .. }
+                | ObserveTarget::WindowTitle { .. }
+                | ObserveTarget::ProcessName { .. }
+        );
+        let use_occluded_settle = target_hwnd != 0
+            && (req.observe.capture_occluded_window
+                || (explicit_win
+                    && window_rect
+                        .map(|r| Self::is_window_occluded_center(target_hwnd, r))
+                        .unwrap_or(false)))
+            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
+
+        let pre_hash = if use_occluded_settle {
+            window_rect
+                .and_then(|r| {
+                    self.capture
+                        .poll_window_occluded_hash(target_hwnd, r, req.observe.ocr_crop)
+                        .ok()
+                })
+                .unwrap_or(0)
+        } else {
+            let _ = self.capture.poll_change(settle_region, 0);
+            self.capture.last_frame_hash()
+        };
 
         let t_act = Instant::now();
         let actions = self.execute_actions(&req.actions);
         let actions_us = elapsed_us(t_act);
 
-        let (settled, observed_change, first_change_us, settle_us) =
-            self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+        let extract_only_roi = !req.observe.include_image && req.observe.ocr_crop.is_some();
+        let (settled, observed_change, first_change_us, settle_us, prefetched_frame) =
+            if use_occluded_settle {
+                if let Some(r) = window_rect {
+                    self.wait_until_settled_occluded(
+                        target_hwnd,
+                        r,
+                        req.observe.ocr_crop,
+                        extract_only_roi,
+                        pre_hash,
+                        &req.settle,
+                    )
+                } else {
+                    let (s, o, f, su) =
+                        self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                    (s, o, f, su, None)
+                }
+            } else {
+                let (s, o, f, su) =
+                    self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                (s, o, f, su, None)
+            };
 
         if self.flight_recorder.is_running() {
             let label = actions
@@ -2016,7 +2280,9 @@ impl CubitEngine {
                 .record_bookmark_if_running(&self.capture, &self.events, &label);
         }
 
-        let mut observation = self.observe(&req.observe)?;
+        let prefetched_is_crop = prefetched_frame.is_some() && extract_only_roi;
+        let mut observation =
+            self.observe_inner(&req.observe, prefetched_frame, prefetched_is_crop)?;
         observation.timing.actions_us = actions_us;
         observation.timing.first_change_us = first_change_us;
         observation.timing.settle_us = settle_us;

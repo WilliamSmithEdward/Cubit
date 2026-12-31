@@ -1,28 +1,817 @@
 use crate::capture::encode::RawFrame;
 use crate::types::{OcrLine, OcrResult, OcrWord, Rect, elapsed_us};
 use anyhow::{Result, anyhow};
+use std::collections::HashSet;
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Instant;
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap,
+};
 use windows::Media::Ocr::OcrEngine;
 use windows::Win32::System::WinRT::{IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::Interface;
 
-/// Runs native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`) directly on a captured BGRA frame.
-/// Zero external binaries or downloads; returns word-level and line-level absolute screen coordinates.
+/// Agile MTA-cached WinRT `OcrEngine` so repeat OCR calls skip language-profile and model creation.
+struct CachedOcrEngine(OcrEngine);
+unsafe impl Send for CachedOcrEngine {}
+unsafe impl Sync for CachedOcrEngine {}
+
+fn shared_ocr_engine() -> Result<&'static OcrEngine> {
+    static ENGINE: OnceLock<Result<CachedOcrEngine, String>> = OnceLock::new();
+    let res = ENGINE.get_or_init(|| {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        OcrEngine::TryCreateFromUserProfileLanguages()
+            .map(CachedOcrEngine)
+            .map_err(|e| {
+                format!("Windows OcrEngine unavailable (install a Windows OCR language pack): {e}")
+            })
+    });
+    match res {
+        Ok(c) => Ok(&c.0),
+        Err(msg) => Err(anyhow!("{msg}")),
+    }
+}
+
+/// Per-row perceptual signature (exact 64-bit hash + 64-bucket horizontal ink mask + 64-bucket luma).
+/// Tolerates +-1..6 RGB DirectWrite/ClearType fractional-DPI subpixel shifts during vertical scroll
+/// while rejecting genuine character/line changes.
+#[derive(Debug, Clone)]
+pub struct RowSignature {
+    pub exact_hash: u64,
+    pub ink_mask: u64,
+    pub luma64: [u8; 64],
+}
+
+/// Per-HWND cached scanline fingerprint and OCR result for pixel-exact differential strip OCR.
+#[derive(Debug, Clone)]
+pub struct OcrFrameCache {
+    pub rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub row_hashes: Vec<u64>,
+    pub row_sigs: Vec<RowSignature>,
+    pub result: OcrResult,
+}
+
+fn detect_consensus_bg(frame: &RawFrame) -> (i16, i16, i16) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 20 || h < 20 {
+        return (0, 0, 0);
+    }
+    let ix = 8.min(w / 4);
+    let iy = 8.min(h / 4);
+    let pts = [
+        (ix, iy),
+        (w - 1 - ix, iy),
+        (ix, h - 1 - iy),
+        (w - 1 - ix, h - 1 - iy),
+        (w / 2, iy),
+        (w / 2, h - 1 - iy),
+    ];
+    let samples: [(i16, i16, i16); 6] = pts.map(|(x, y)| {
+        let i = (y * w + x) * 4;
+        (frame.bgra[i] as i16, frame.bgra[i + 1] as i16, frame.bgra[i + 2] as i16)
+    });
+    for &cand in &samples {
+        let agrees = samples
+            .iter()
+            .filter(|&&(b, g, r)| (b - cand.0).abs() <= 5 && (g - cand.1).abs() <= 5 && (r - cand.2).abs() <= 5)
+            .count();
+        if agrees >= 3 {
+            return cand;
+        }
+    }
+    samples[0]
+}
+
+/// Computes both exact FNV-1a row hashes and ClearType/fractional-DPI-tolerant 64-bucket row
+/// signatures in one ~90us linear scan.
+pub fn compute_row_signatures(frame: &RawFrame) -> (Vec<u64>, Vec<RowSignature>) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let stride = w * 4;
+    let mut hashes = Vec::with_capacity(h);
+    let mut sigs = Vec::with_capacity(h);
+    let (bg_b, bg_g, bg_r) = detect_consensus_bg(frame);
+    const RGB_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
+
+    for y in 0..h {
+        let row = &frame.bgra[y * stride..(y + 1) * stride];
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for chunk in row.chunks_exact(8) {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap()) & RGB_MASK;
+            hash ^= word;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if (w & 1) == 1 && stride >= 4 {
+            let tail = &row[stride - 4..];
+            let word = (tail[0] as u64) | ((tail[1] as u64) << 8) | ((tail[2] as u64) << 16);
+            hash ^= word;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hashes.push(hash);
+
+        let mut ink_mask = 0u64;
+        let mut luma64 = [0u8; 64];
+        if w > 0 {
+            for b in 0..64usize {
+                let x0 = (b * w) / 64;
+                let x1 = (((b + 1) * w) / 64).max(x0 + 1).min(w);
+                let step = ((x1 - x0) / 4).max(1);
+                let mut sum_luma = 0u32;
+                let mut cnt = 0u32;
+                let mut has_ink = false;
+                let mut x = x0;
+                while x < x1 {
+                    let i = x * 4;
+                    let pb = row[i] as i16;
+                    let pg = row[i + 1] as i16;
+                    let pr = row[i + 2] as i16;
+                    if (pb - bg_b).abs() > 24 || (pg - bg_g).abs() > 24 || (pr - bg_r).abs() > 24 {
+                        has_ink = true;
+                    }
+                    sum_luma += ((pr as u32) + ((pg as u32) << 1) + (pb as u32)) >> 2;
+                    cnt += 1;
+                    x += step;
+                }
+                if has_ink {
+                    ink_mask |= 1u64 << b;
+                }
+                luma64[b] = (sum_luma / cnt.max(1)) as u8;
+            }
+        }
+        sigs.push(RowSignature {
+            exact_hash: hash,
+            ink_mask,
+            luma64,
+        });
+    }
+    (hashes, sigs)
+}
+
+pub fn compute_row_hashes(frame: &RawFrame) -> Vec<u64> {
+    compute_row_signatures(frame).0
+}
+
+fn rows_perceptually_match(a: &RowSignature, b: &RowSignature) -> bool {
+    if a.exact_hash == b.exact_hash {
+        return true;
+    }
+    if (a.ink_mask ^ b.ink_mask).count_ones() > 2 {
+        return false;
+    }
+    let mut sum_diff = 0u32;
+    let mut max_diff = 0u32;
+    for i in 0..64 {
+        let d = (a.luma64[i] as i16 - b.luma64[i] as i16).unsigned_abs() as u32;
+        sum_diff += d;
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    sum_diff <= 220 && max_diff <= 22
+}
+
+/// Checks if `cur_sig` matches `prev_sigs` at index `py` allowing +-1px fractional-DPI rounding.
+fn row_matches_near(cur_sig: &RowSignature, prev_sigs: &[RowSignature], py: usize) -> bool {
+    if rows_perceptually_match(cur_sig, &prev_sigs[py]) {
+        return true;
+    }
+    if py > 0 && rows_perceptually_match(cur_sig, &prev_sigs[py - 1]) {
+        return true;
+    }
+    if py + 1 < prev_sigs.len() && rows_perceptually_match(cur_sig, &prev_sigs[py + 1]) {
+        return true;
+    }
+    false
+}
+
+/// Detects uniform background margins on `frame` and returns the tight ink bounding box (in
+/// frame-local coordinates with generous 12px quiet-zone padding for WinRT OCR accuracy).
+/// Returns `Ok(None)` if the frame is solid uniform background (zero text to recognize), or
+/// `Ok(Some(sub_rel))` if trimming saves at least 15% of pixel area.
+fn detect_trimmed_ink_subrect(frame: &RawFrame) -> Option<Option<Rect>> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 32 || h < 20 {
+        return None;
+    }
+    let ix = 8.min(w / 4);
+    let iy = 8.min(h / 4);
+    let sample_pts = [
+        (ix, iy),
+        (w - 1 - ix, iy),
+        (ix, h - 1 - iy),
+        (w - 1 - ix, h - 1 - iy),
+        (w / 2, iy),
+        (w / 2, h - 1 - iy),
+    ];
+    let read_rgb = |x: usize, y: usize| -> (i16, i16, i16) {
+        let i = (y * w + x) * 4;
+        (frame.bgra[i] as i16, frame.bgra[i + 1] as i16, frame.bgra[i + 2] as i16)
+    };
+    let samples: [(i16, i16, i16); 6] = sample_pts.map(|(x, y)| read_rgb(x, y));
+
+    // Find a consensus background color shared by at least 4 of the 6 inset border sample points.
+    let mut bg: Option<(i16, i16, i16)> = None;
+    for &cand in &samples {
+        let agrees = samples
+            .iter()
+            .filter(|&&(b, g, r)| (b - cand.0).abs() <= 5 && (g - cand.1).abs() <= 5 && (r - cand.2).abs() <= 5)
+            .count();
+        if agrees >= 4 {
+            bg = Some(cand);
+            break;
+        }
+    }
+    let (bg_b, bg_g, bg_r) = bg?;
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    let stride = w * 4;
+
+    // Inset scan by 2px so 1px window/pane divider lines along crop edges do not defeat trimming.
+    let scan_x0 = 2.min(w / 4);
+    let scan_x1 = w.saturating_sub(2).max(scan_x0 + 1);
+    let scan_y0 = 2.min(h / 4);
+    let scan_y1 = h.saturating_sub(2).max(scan_y0 + 1);
+
+    for y in (scan_y0..scan_y1).step_by(2) {
+        let row = &frame.bgra[y * stride..(y + 1) * stride];
+        for x in (scan_x0..scan_x1).step_by(2) {
+            let i = x * 4;
+            if (row[i] as i16 - bg_b).abs() > 12
+                || (row[i + 1] as i16 - bg_g).abs() > 12
+                || (row[i + 2] as i16 - bg_r).abs() > 12
+            {
+                found = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if !found {
+        return Some(None);
+    }
+
+    let pad = 12usize;
+    let x0 = min_x.saturating_sub(pad);
+    let y0 = min_y.saturating_sub(pad);
+    let x1 = (max_x + 2 + pad).min(w);
+    let y1 = (max_y + 2 + pad).min(h);
+    let tw = x1.saturating_sub(x0);
+    let th = y1.saturating_sub(y0);
+    if tw >= 16 && th >= 12 && (tw * th) * 100 < (w * h) * 85 {
+        Some(Some(Rect::new(x0 as i32, y0 as i32, tw as i32, th as i32)))
+    } else {
+        None
+    }
+}
+
+fn recognize_frame_trimmed(frame: &RawFrame) -> Result<OcrResult> {
+    let start = Instant::now();
+    match detect_trimmed_ink_subrect(frame) {
+        Some(None) => Ok(OcrResult {
+            region: frame.rect,
+            text: String::new(),
+            lines: Vec::new(),
+            elapsed_us: elapsed_us(start),
+            fast_path: Some("empty".into()),
+        }),
+        Some(Some(sub_rel)) => {
+            let abs = Rect::new(
+                frame.rect.x + sub_rel.x,
+                frame.rect.y + sub_rel.y,
+                sub_rel.width,
+                sub_rel.height,
+            );
+            if let Some(sub) = frame.crop(abs) {
+                let mut res = recognize_frame(&sub)?;
+                res.region = frame.rect;
+                res.elapsed_us = elapsed_us(start);
+                res.fast_path = Some(format!("trimmed({}x{})", sub.width, sub.height));
+                return Ok(res);
+            }
+            recognize_frame(frame)
+        }
+        None => {
+            let mut res = recognize_frame(frame)?;
+            res.fast_path = Some(format!("full({}x{})", frame.width, frame.height));
+            Ok(res)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerticalScroll {
+    Up {
+        dy: usize,
+        overlap_end: usize,
+        first_mismatch_in_overlap: Option<usize>,
+    },
+    Down {
+        dy: usize,
+        overlap_start: usize,
+        last_mismatch_in_overlap: Option<usize>,
+    },
+}
+
+/// Detects vertical scroll shift between `prev_sigs` and `cur_sigs` in ~50us, tolerating
+/// DirectWrite/ClearType fractional-DPI subpixel shifts (+-1px rounding) while verifying
+/// 64-bucket perceptual luma consistency across the entire overlapping region.
+fn detect_vertical_scroll(
+    prev: &[RowSignature],
+    cur: &[RowSignature],
+) -> Option<VerticalScroll> {
+    let h = cur.len();
+    if prev.len() != h || h < 64 {
+        return None;
+    }
+    const ANCHOR_H: usize = 18;
+    // Collect up to 3 well-spaced distinctive text-bearing anchor bands (upper, middle, lower)
+    // so both large scroll-ups (overlap at top) and large scroll-downs (overlap at bottom)
+    // always hit an overlapping anchor.
+    let mut anchors: Vec<usize> = Vec::with_capacity(3);
+    let zones = [
+        (h / 12, h / 3),
+        (h / 3, (h * 2) / 3),
+        ((h * 2) / 3, h.saturating_sub(ANCHOR_H)),
+    ];
+    for (z_start, z_end) in zones {
+        let mut y = z_start;
+        let limit = z_end.min(h.saturating_sub(ANCHOR_H));
+        while y <= limit {
+            let mut distinct_rows = HashSet::with_capacity(ANCHOR_H);
+            let mut inked = 0usize;
+            for row in y..y + ANCHOR_H {
+                let m = cur[row].ink_mask;
+                if m.count_ones() >= 2 {
+                    inked += 1;
+                    distinct_rows.insert(cur[row].exact_hash);
+                }
+            }
+            if inked >= 4 && distinct_rows.len() >= 3 {
+                anchors.push(y);
+                break;
+            }
+            y += 6;
+        }
+    }
+    if anchors.is_empty() {
+        return None;
+    }
+
+    // Compute active vertical ink bounds of `prev` so unused empty margins at the bottom
+    // (common in terminals/chats) are not miscounted against newly scrolled-in text!
+    let prev_active_top = prev
+        .iter()
+        .position(|s| s.ink_mask != 0)
+        .unwrap_or(0)
+        .saturating_sub(4);
+    let prev_active_bot = prev
+        .iter()
+        .rposition(|s| s.ink_mask != 0)
+        .map(|y| (y + 5).min(h))
+        .unwrap_or(h);
+
+    for a_y in anchors {
+        // Scan `prev` for a perceptually matching anchor at offset `p_y != a_y`.
+        for p_y in 0..=(h - ANCHOR_H) {
+            if p_y == a_y {
+                continue;
+            }
+            // Fast bitmask pre-filter on anchor rows.
+            let mut anchor_hits = 0usize;
+            let mut anchor_ok = true;
+            for k in 0..ANCHOR_H {
+                if row_matches_near(&cur[a_y + k], prev, p_y + k) {
+                    anchor_hits += 1;
+                } else if k + 1 - anchor_hits > 2 {
+                    anchor_ok = false;
+                    break;
+                }
+            }
+            if !anchor_ok || anchor_hits < ANCHOR_H - 2 {
+                continue;
+            }
+
+            if p_y > a_y {
+                // Content scrolled UP by dy pixels (new lines appeared at bottom).
+                let raw_dy = p_y - a_y;
+                if raw_dy < 8 || raw_dy + 40 > prev_active_bot {
+                    continue;
+                }
+                // Refine across raw_dy-1..=raw_dy+1 maximizing exact zero-offset perceptual matches
+                // so +-1px fractional-DPI tolerance never introduces a 1px systematic drift.
+                let mut dy = raw_dy;
+                let mut best_exact = 0usize;
+                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(prev_active_bot.saturating_sub(40)) {
+                    let ov = prev_active_bot - cand;
+                    let exact = (0..ov)
+                        .filter(|&r| rows_perceptually_match(&cur[r], &prev[r + cand]))
+                        .count();
+                    if exact > best_exact {
+                        best_exact = exact;
+                        dy = cand;
+                    }
+                }
+                let overlap = prev_active_bot - dy;
+                let mut matched = 0usize;
+                let mut consec_miss = 0usize;
+                let mut first_mismatch: Option<usize> = None;
+                for r in 0..overlap {
+                    if row_matches_near(&cur[r], prev, r + dy) {
+                        matched += 1;
+                        consec_miss = 0;
+                    } else if r + 6 < overlap {
+                        consec_miss += 1;
+                        if consec_miss >= 3 && first_mismatch.is_none() {
+                            first_mismatch = Some(r.saturating_sub(2));
+                        }
+                    }
+                }
+                if matched * 100 >= overlap * 90 {
+                    return Some(VerticalScroll::Up {
+                        dy,
+                        overlap_end: overlap,
+                        first_mismatch_in_overlap: first_mismatch,
+                    });
+                }
+            } else {
+                // Content scrolled DOWN by dy pixels (new lines appeared at top).
+                let raw_dy = a_y - p_y;
+                if raw_dy < 8 || prev_active_top + raw_dy + 40 > h {
+                    continue;
+                }
+                let mut dy = raw_dy;
+                let mut best_exact = 0usize;
+                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(h.saturating_sub(prev_active_top + 40)) {
+                    let ov_start = prev_active_top + cand;
+                    let exact = (ov_start..h)
+                        .filter(|&r| rows_perceptually_match(&cur[r], &prev[r - cand]))
+                        .count();
+                    if exact > best_exact {
+                        best_exact = exact;
+                        dy = cand;
+                    }
+                }
+                let ov_start = prev_active_top + dy;
+                let overlap = h - ov_start;
+                let mut matched = 0usize;
+                let mut consec_miss = 0usize;
+                let mut last_mismatch: Option<usize> = None;
+                for r in ov_start..h {
+                    if row_matches_near(&cur[r], prev, r - dy) {
+                        matched += 1;
+                        consec_miss = 0;
+                    } else if r > ov_start + 6 {
+                        consec_miss += 1;
+                        if consec_miss >= 3 {
+                            last_mismatch = Some(r);
+                        }
+                    }
+                }
+                if matched * 100 >= overlap * 90 {
+                    return Some(VerticalScroll::Down {
+                        dy,
+                        overlap_start: ov_start,
+                        last_mismatch_in_overlap: last_mismatch,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn shift_ocr_line(mut line: OcrLine, delta_y: i32) -> OcrLine {
+    line.rect.y += delta_y;
+    for w in &mut line.words {
+        w.rect.y += delta_y;
+    }
+    line
+}
+
+fn merge_ocr_lines(mut kept: Vec<OcrLine>, fresh: Vec<OcrLine>) -> Vec<OcrLine> {
+    for fl in fresh {
+        let fcy = fl.rect.y + fl.rect.height / 2;
+        let dup = kept.iter().any(|kl| {
+            let kcy = kl.rect.y + kl.rect.height / 2;
+            (fcy - kcy).abs() <= 4
+        });
+        if !dup {
+            kept.push(fl);
+        }
+    }
+    kept.sort_by_key(|l| (l.rect.y + l.rect.height / 2, l.rect.x));
+    kept
+}
+
+/// Pixel-exact differential scroll-aware OCR:
+/// - Identical frames return cached results in ~0.05ms (zero WinRT calls, zero glyph jitter).
+/// - Vertically scrolled terminals/logs/chats reuse all shifted cached lines and OCR only the
+///   newly exposed strip (3-6x faster with zero jitter on scrolled lines).
+/// - Localized in-place updates OCR only the dirty horizontal band.
+/// - Full redraws still auto-trim empty background margins before invoking WinRT OCR.
+pub fn recognize_frame_incremental(
+    frame: &RawFrame,
+    prev_cache: Option<&OcrFrameCache>,
+) -> Result<(OcrResult, OcrFrameCache)> {
+    let start = Instant::now();
+    if frame.width == 0 || frame.height == 0 {
+        return Err(anyhow!("Cannot run OCR on empty frame"));
+    }
+    let (cur_hashes, cur_sigs) = compute_row_signatures(frame);
+    let h = frame.height as usize;
+
+    if let Some(prev) = prev_cache {
+        if prev.rect == frame.rect && prev.width == frame.width && prev.height == frame.height {
+            // Fast Path 0: Pixel-identical frame (~0.05ms, zero glyph jitter).
+            if prev.row_hashes == cur_hashes {
+                let mut res = prev.result.clone();
+                res.elapsed_us = elapsed_us(start);
+                res.fast_path = Some("cache_hit".into());
+                let cache = OcrFrameCache {
+                    rect: frame.rect,
+                    width: frame.width,
+                    height: frame.height,
+                    row_hashes: cur_hashes,
+                    row_sigs: cur_sigs,
+                    result: res.clone(),
+                };
+                return Ok((res, cache));
+            }
+
+            // Fast Path 1: Vertical scroll shift (DirectWrite/fractional-DPI tolerant).
+            if let Some(scroll) = detect_vertical_scroll(&prev.row_sigs, &cur_sigs) {
+                match scroll {
+                    VerticalScroll::Up {
+                        dy,
+                        overlap_end,
+                        first_mismatch_in_overlap,
+                    } => {
+                        let clean_limit = match first_mismatch_in_overlap {
+                            Some(m) => m.saturating_sub(14).min(overlap_end),
+                            None => overlap_end,
+                        } as i32;
+
+                        if clean_limit >= 24 {
+                            let mut kept = Vec::new();
+                            for l in &prev.result.lines {
+                                let local_top = (l.rect.y - frame.rect.y) - dy as i32;
+                                let local_bot = local_top + l.rect.height;
+                                if local_top >= 0 && local_bot <= clean_limit - 2 {
+                                    kept.push(shift_ocr_line(l.clone(), -(dy as i32)));
+                                }
+                            }
+                            let strip_y0 = kept
+                                .iter()
+                                .map(|l| l.rect.bottom() - frame.rect.y)
+                                .max()
+                                .unwrap_or(0)
+                                .min(clean_limit)
+                                .max(0) as usize;
+                            let strip_h = h.saturating_sub(strip_y0);
+                            if strip_h > 0 && strip_h * 100 < h * 85 {
+                                let strip_abs = Rect::new(
+                                    frame.rect.x,
+                                    frame.rect.y + strip_y0 as i32,
+                                    frame.width as i32,
+                                    strip_h as i32,
+                                );
+                                if let Some(strip_frame) = frame.crop(strip_abs) {
+                                    let strip_res = recognize_frame_trimmed(&strip_frame)?;
+                                    let inner = strip_res.fast_path.clone().unwrap_or_default();
+                                    let lines = merge_ocr_lines(kept, strip_res.lines);
+                                    let text = lines
+                                        .iter()
+                                        .map(|l| l.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let res = OcrResult {
+                                        region: frame.rect,
+                                        text,
+                                        lines,
+                                        elapsed_us: elapsed_us(start),
+                                        fast_path: Some(format!(
+                                            "scroll_up(dy={},strip={}x{},inner={})",
+                                            dy, strip_frame.width, strip_frame.height, inner
+                                        )),
+                                    };
+                                    let cache = OcrFrameCache {
+                                        rect: frame.rect,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        row_hashes: cur_hashes,
+                                        row_sigs: cur_sigs,
+                                        result: res.clone(),
+                                    };
+                                    return Ok((res, cache));
+                                }
+                            }
+                        }
+                    }
+                    VerticalScroll::Down {
+                        dy,
+                        overlap_start,
+                        last_mismatch_in_overlap,
+                    } => {
+                        let clean_start = match last_mismatch_in_overlap {
+                            Some(m) => (m + 14).max(overlap_start).min(h),
+                            None => overlap_start,
+                        } as i32;
+
+                        if (h as i32 - clean_start) >= 24 {
+                            let mut kept = Vec::new();
+                            for l in &prev.result.lines {
+                                let local_top = (l.rect.y - frame.rect.y) + dy as i32;
+                                let local_bot = local_top + l.rect.height;
+                                if local_top >= clean_start + 2 && local_bot <= h as i32 {
+                                    kept.push(shift_ocr_line(l.clone(), dy as i32));
+                                }
+                            }
+                            let strip_y1 = kept
+                                .iter()
+                                .map(|l| l.rect.y - frame.rect.y)
+                                .min()
+                                .unwrap_or(h as i32)
+                                .max(clean_start)
+                                .min(h as i32) as usize;
+                            if strip_y1 > 0 && strip_y1 * 100 < h * 85 {
+                                let strip_abs = Rect::new(
+                                    frame.rect.x,
+                                    frame.rect.y,
+                                    frame.width as i32,
+                                    strip_y1 as i32,
+                                );
+                                if let Some(strip_frame) = frame.crop(strip_abs) {
+                                    let strip_res = recognize_frame_trimmed(&strip_frame)?;
+                                    let inner = strip_res.fast_path.clone().unwrap_or_default();
+                                    let lines = merge_ocr_lines(kept, strip_res.lines);
+                                    let text = lines
+                                        .iter()
+                                        .map(|l| l.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let res = OcrResult {
+                                        region: frame.rect,
+                                        text,
+                                        lines,
+                                        elapsed_us: elapsed_us(start),
+                                        fast_path: Some(format!(
+                                            "scroll_down(dy={},strip={}x{},inner={})",
+                                            dy, strip_frame.width, strip_frame.height, inner
+                                        )),
+                                    };
+                                    let cache = OcrFrameCache {
+                                        rect: frame.rect,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        row_hashes: cur_hashes,
+                                        row_sigs: cur_sigs,
+                                        result: res.clone(),
+                                    };
+                                    return Ok((res, cache));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fast Path 2: Localized in-place dirty horizontal band (dialogs, prompts, HUD bars).
+            let mut dirty_min = h;
+            let mut dirty_max = 0usize;
+            for y in 0..h {
+                if cur_hashes[y] != prev.row_hashes[y] {
+                    if y < dirty_min {
+                        dirty_min = y;
+                    }
+                    if y > dirty_max {
+                        dirty_max = y;
+                    }
+                }
+            }
+            if dirty_min <= dirty_max {
+                let band_y0 = dirty_min.saturating_sub(14) as i32;
+                let band_y1 = (dirty_max + 15).min(h) as i32;
+                if ((band_y1 - band_y0) as usize) * 100 < h * 65 {
+                    let mut kept_above = Vec::new();
+                    let mut kept_below = Vec::new();
+                    for l in &prev.result.lines {
+                        let local_top = l.rect.y - frame.rect.y;
+                        let local_bot = local_top + l.rect.height;
+                        if local_bot <= band_y0 - 2 {
+                            kept_above.push(l.clone());
+                        } else if local_top >= band_y1 + 2 {
+                            kept_below.push(l.clone());
+                        }
+                    }
+                    let strip_y0 = kept_above
+                        .iter()
+                        .map(|l| l.rect.bottom() - frame.rect.y)
+                        .max()
+                        .unwrap_or(0)
+                        .min(band_y0)
+                        .max(0) as usize;
+                    let strip_y1 = kept_below
+                        .iter()
+                        .map(|l| l.rect.y - frame.rect.y)
+                        .min()
+                        .unwrap_or(h as i32)
+                        .max(band_y1)
+                        .min(h as i32) as usize;
+                    let strip_h = strip_y1.saturating_sub(strip_y0);
+                    if strip_h > 0 && strip_h * 100 < h * 75 {
+                        let strip_abs = Rect::new(
+                            frame.rect.x,
+                            frame.rect.y + strip_y0 as i32,
+                            frame.width as i32,
+                            strip_h as i32,
+                        );
+                        if let Some(strip_frame) = frame.crop(strip_abs) {
+                            let strip_res = recognize_frame_trimmed(&strip_frame)?;
+                            let inner = strip_res.fast_path.clone().unwrap_or_default();
+                            let mut kept = kept_above;
+                            kept.extend(kept_below);
+                            let lines = merge_ocr_lines(kept, strip_res.lines);
+                            let text = lines
+                                .iter()
+                                .map(|l| l.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let res = OcrResult {
+                                region: frame.rect,
+                                text,
+                                lines,
+                                elapsed_us: elapsed_us(start),
+                                fast_path: Some(format!(
+                                    "dirty_band({}x{},inner={})",
+                                    strip_frame.width, strip_frame.height, inner
+                                )),
+                            };
+                            let cache = OcrFrameCache {
+                                rect: frame.rect,
+                                width: frame.width,
+                                height: frame.height,
+                                row_hashes: cur_hashes,
+                                row_sigs: cur_sigs,
+                                result: res.clone(),
+                            };
+                            return Ok((res, cache));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast Path 3: Full frame (with blank-margin auto-trimming).
+    let mut res = recognize_frame_trimmed(frame)?;
+    res.elapsed_us = elapsed_us(start);
+    let cache = OcrFrameCache {
+        rect: frame.rect,
+        width: frame.width,
+        height: frame.height,
+        row_hashes: cur_hashes,
+        row_sigs: cur_sigs,
+        result: res.clone(),
+    };
+    Ok((res, cache))
+}
+
+/// Runs native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`) directly on a captured BGRA frame,
+/// caching the WinRT engine across calls and stitching column-fragmented monospace/terminal lines
+/// back into clean left-to-right, top-to-bottom reading order.
 pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
     let start = Instant::now();
     if frame.width == 0 || frame.height == 0 {
         return Err(anyhow!("Cannot run OCR on empty frame"));
     }
 
-    // Ensure WinRT is initialized on this thread (harmless if already initialized).
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
 
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .map_err(|e| anyhow!("Windows OcrEngine unavailable (install a Windows OCR language pack): {e}"))?;
+    let engine = shared_ocr_engine()?;
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096);
     if frame.width > max_dim || frame.height > max_dim {
@@ -67,11 +856,10 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
     }
 
     let win_res = engine.RecognizeAsync(&bitmap)?.get()?;
-    let full_text = win_res.Text()?.to_string();
     let win_lines = win_res.Lines()?;
     let line_count = win_lines.Size()?;
 
-    let mut lines = Vec::with_capacity(line_count as usize);
+    let mut raw_lines = Vec::with_capacity(line_count as usize);
     for li in 0..line_count {
         let wl = win_lines.GetAt(li)?;
         let line_text = wl.Text()?.to_string();
@@ -97,19 +885,164 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
             });
         }
 
-        lines.push(OcrLine {
+        raw_lines.push(OcrLine {
             text: line_text,
             rect: line_rect,
             words,
         });
     }
 
+    let lines = stitch_ocr_rows(raw_lines);
+    let full_text = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     Ok(OcrResult {
         region: frame.rect,
         text: full_text,
         lines,
         elapsed_us: elapsed_us(start),
+        fast_path: None,
     })
+}
+
+/// Stitches WinRT OCR column-fragmented lines that share the same visual row back into clean
+/// left-to-right, top-to-bottom reading-order lines (~15-30us).
+fn stitch_ocr_rows(mut raw: Vec<OcrLine>) -> Vec<OcrLine> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+
+    let mut heights: Vec<i32> = raw
+        .iter()
+        .map(|l| l.rect.height)
+        .filter(|&h| h > 2)
+        .collect();
+    heights.sort_unstable();
+    let median_h = heights.get(heights.len() / 2).copied().unwrap_or(14);
+    let row_tol = ((median_h as f32) * 0.55).round().clamp(6.0, 14.0) as i32;
+
+    raw.sort_by_key(|l| (l.rect.y + l.rect.height / 2, l.rect.x));
+
+    let mut rows: Vec<(i32, Vec<OcrLine>)> = Vec::with_capacity(raw.len());
+    for line in raw {
+        let cy = line.rect.y + line.rect.height / 2;
+        if let Some((row_cy, group)) = rows.last_mut() {
+            if (cy - *row_cy).abs() <= row_tol {
+                let n = group.len() as i32;
+                *row_cy = (*row_cy * n + cy) / (n + 1);
+                group.push(line);
+                continue;
+            }
+        }
+        rows.push((cy, vec![line]));
+    }
+
+    let mut stitched = Vec::with_capacity(rows.len());
+    for (_, mut group) in rows {
+        if group.len() == 1 {
+            stitched.push(group.pop().unwrap());
+            continue;
+        }
+        group.sort_by_key(|l| l.rect.x);
+        let mut combined_text = String::new();
+        let mut combined_rect = Rect::default();
+        let mut combined_words = Vec::new();
+        for part in group {
+            let trimmed = part.text.trim();
+            if !trimmed.is_empty() {
+                if !combined_text.is_empty() {
+                    combined_text.push(' ');
+                }
+                combined_text.push_str(trimmed);
+            }
+            combined_rect = combined_rect.union(part.rect);
+            combined_words.extend(part.words);
+        }
+        stitched.push(OcrLine {
+            text: combined_text,
+            rect: combined_rect,
+            words: combined_words,
+        });
+    }
+    stitched
+}
+
+/// Computes an ultra-concise delta of newly appeared OCR lines relative to the previous snapshot,
+/// detecting scrolling terminal / log overlap first so agents only read fresh lines.
+pub fn format_ocr_diff(prev: &[String], cur: &[String]) -> String {
+    if cur.is_empty() {
+        return "(no OCR text)\n".into();
+    }
+    if prev.is_empty() {
+        let mut out = format!("OCR (+{} lines):\n", cur.len());
+        for line in cur {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+
+    // 1. Exact scrolling-buffer overlap: find the longest suffix of `prev` matching a prefix of `cur`
+    // (allowing up to 1 minor OCR glyph jitter via normalized alphanumeric comparison).
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let prev_n: Vec<String> = prev.iter().map(|s| norm(s)).collect();
+    let cur_n: Vec<String> = cur.iter().map(|s| norm(s)).collect();
+
+    let max_k = prev_n.len().min(cur_n.len());
+    let mut best_overlap = 0usize;
+    for k in (2..=max_k).rev() {
+        let matches = prev_n[prev_n.len() - k..]
+            .iter()
+            .zip(cur_n[..k].iter())
+            .filter(|(a, b)| a == b && !a.is_empty())
+            .count();
+        if matches * 10 >= k * 8 {
+            best_overlap = k;
+            break;
+        }
+    }
+
+    if best_overlap > 0 {
+        let new_slice = &cur[best_overlap..];
+        if new_slice.is_empty() {
+            return "OCR DIFF (no new lines)\n".into();
+        }
+        let mut out = format!("OCR DIFF (+{} new lines, {} unchanged scrolled):\n", new_slice.len(), best_overlap);
+        for line in new_slice {
+            out.push_str("+ ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+
+    // 2. Fallback: lines in `cur` whose normalized form was not in `prev`.
+    let prev_set: HashSet<&str> = prev_n.iter().map(|s| s.as_str()).collect();
+    let added: Vec<&String> = cur
+        .iter()
+        .zip(cur_n.iter())
+        .filter(|(_, cn)| !cn.is_empty() && !prev_set.contains(cn.as_str()))
+        .map(|(orig, _)| orig)
+        .collect();
+    if added.is_empty() {
+        return "OCR DIFF (no new lines)\n".into();
+    }
+    let mut out = format!("OCR DIFF (+{} changed/new lines):\n", added.len());
+    for line in added {
+        out.push_str("+ ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Finds the tightest bounding rectangle matching `query` (case-insensitive) in an OCR result.
@@ -166,4 +1099,151 @@ pub fn find_ocr_text_rect(ocr: &OcrResult, query: &str) -> Option<Rect> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid_frame(w: u32, h: u32, bgr: (u8, u8, u8)) -> RawFrame {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            bgra.push(bgr.0);
+            bgra.push(bgr.1);
+            bgra.push(bgr.2);
+            bgra.push(255);
+        }
+        RawFrame {
+            rect: Rect::new(100, 100, w as i32, h as i32),
+            width: w,
+            height: h,
+            bgra,
+            seq: 1,
+            dirty_rects: Vec::new(),
+            backend: "test",
+        }
+    }
+
+    fn draw_text_bar(frame: &mut RawFrame, x0: usize, y0: usize, bw: usize, bh: usize, seed: u8) {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        for y in y0..(y0 + bh).min(h) {
+            for x in x0..(x0 + bw).min(w) {
+                let i = (y * w + x) * 4;
+                frame.bgra[i] = seed.wrapping_add((x as u8).wrapping_mul(7)).wrapping_add((y as u8).wrapping_mul(13));
+                frame.bgra[i + 1] = 200u8.wrapping_sub((y as u8).wrapping_mul(5));
+                frame.bgra[i + 2] = 240u8.wrapping_sub((x as u8).wrapping_mul(3));
+            }
+        }
+    }
+
+    #[test]
+    fn row_stitching_merges_same_visual_line_left_to_right() {
+        let raw = vec![
+            OcrLine {
+                text: "on body>".into(),
+                rect: Rect::new(180, 120, 60, 16),
+                words: vec![],
+            },
+            OcrLine {
+                text: "<worn".into(),
+                rect: Rect::new(110, 121, 50, 15),
+                words: vec![],
+            },
+            OcrLine {
+                text: "leather armor".into(),
+                rect: Rect::new(280, 119, 100, 16),
+                words: vec![],
+            },
+            OcrLine {
+                text: "Next line".into(),
+                rect: Rect::new(110, 145, 70, 16),
+                words: vec![],
+            },
+        ];
+        let stitched = stitch_ocr_rows(raw);
+        assert_eq!(stitched.len(), 2);
+        assert_eq!(stitched[0].text, "<worn on body> leather armor");
+        assert_eq!(stitched[1].text, "Next line");
+    }
+
+    #[test]
+    fn detects_vertical_scroll_up_and_down() {
+        let mut prev = make_solid_frame(200, 200, (16, 16, 16));
+        for row_idx in 0..8 {
+            draw_text_bar(&mut prev, 10, 10 + row_idx * 22, 120, 12, (row_idx as u8 + 1) * 29);
+        }
+        // Build scrolled-up frame shifted by dy = 44px, with fresh content at the bottom.
+        let dy = 44usize;
+        let mut cur_up = make_solid_frame(200, 200, (16, 16, 16));
+        let stride = 200 * 4;
+        for y in 0..(200 - dy) {
+            cur_up.bgra[y * stride..(y + 1) * stride]
+                .copy_from_slice(&prev.bgra[(y + dy) * stride..(y + dy + 1) * stride]);
+        }
+        draw_text_bar(&mut cur_up, 10, 165, 140, 14, 199);
+
+        let (_, sig_prev) = compute_row_signatures(&prev);
+        let (_, sig_up) = compute_row_signatures(&cur_up);
+        let scroll = detect_vertical_scroll(&sig_prev, &sig_up);
+        assert!(matches!(
+            scroll,
+            Some(VerticalScroll::Up {
+                dy: 44,
+                first_mismatch_in_overlap: None,
+                ..
+            })
+        ));
+
+        // Reverse check: scrolling back down by dy = 44px.
+        let scroll_down = detect_vertical_scroll(&sig_up, &sig_prev);
+        assert!(matches!(
+            scroll_down,
+            Some(VerticalScroll::Down {
+                dy: 44,
+                last_mismatch_in_overlap: None,
+                ..
+            })
+        ));
+
+        // Bottom-padded terminal (like WinTin26 with 70px empty bottom margin):
+        let mut padded_prev = make_solid_frame(300, 300, (13, 17, 23));
+        for row_idx in 0..10 {
+            draw_text_bar(&mut padded_prev, 10, 8 + row_idx * 22, 160, 12, (row_idx as u8 + 1) * 23);
+        }
+        let mut padded_cur = make_solid_frame(300, 300, (13, 17, 23));
+        let pstride = 300 * 4;
+        let pdy = 66usize;
+        for y in 0..(230 - pdy) {
+            padded_cur.bgra[y * pstride..(y + 1) * pstride]
+                .copy_from_slice(&padded_prev.bgra[(y + pdy) * pstride..(y + pdy + 1) * pstride]);
+        }
+        for row_idx in 0..3 {
+            draw_text_bar(&mut padded_cur, 10, 164 + row_idx * 22, 180, 12, 210 + row_idx as u8 * 17);
+        }
+        let (_, sp1) = compute_row_signatures(&padded_prev);
+        let (_, sp2) = compute_row_signatures(&padded_cur);
+        assert!(matches!(
+            detect_vertical_scroll(&sp1, &sp2),
+            Some(VerticalScroll::Up {
+                dy: 66,
+                first_mismatch_in_overlap: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn trims_blank_margins_and_detects_empty_surface() {
+        let empty = make_solid_frame(400, 200, (13, 17, 23));
+        assert_eq!(detect_trimmed_ink_subrect(&empty), Some(None));
+
+        let mut sparse = make_solid_frame(400, 200, (13, 17, 23));
+        draw_text_bar(&mut sparse, 20, 40, 100, 20, 77);
+        let trimmed = detect_trimmed_ink_subrect(&sparse)
+            .expect("should detect trim")
+            .expect("should have ink");
+        assert!(trimmed.width < 200);
+        assert!(trimmed.height < 80);
+    }
 }

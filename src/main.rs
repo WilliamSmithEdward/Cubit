@@ -36,11 +36,11 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Named Pipe path for daemon communication (default: \\.\pipe\cubit or CUBIT_PIPE env var)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pipe: Option<String>,
 
     /// Bypass any running daemon and execute directly in-process
-    #[arg(long)]
+    #[arg(long, global = true)]
     standalone: bool,
 
     #[command(subcommand)]
@@ -80,6 +80,12 @@ enum Command {
         /// Force native Windows OCR
         #[arg(long)]
         ocr: bool,
+        /// Return only new/changed OCR lines since last snapshot of this target
+        #[arg(long)]
+        ocr_diff: bool,
+        /// Window-relative sub-rect crop before OCR: x,y,w,h
+        #[arg(long)]
+        ocr_crop: Option<String>,
         /// Skip UIA tree extraction
         #[arg(long)]
         no_uia: bool,
@@ -112,10 +118,31 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Execute a JSON StepRequest (actions + smart settle + observe, or multi-process --workspace step!)
+    /// Execute a JSON StepRequest (or concise --set / --invoke actions) + smart settle + observe
     Step {
-        /// JSON string for StepRequest, WorkspaceStepRequest, or array of Action objects
-        json_payload: String,
+        /// Optional JSON string or @file.json for StepRequest, WorkspaceStepRequest, or array of Actions
+        json_payload: Option<String>,
+        /// Read StepRequest/WorkspaceStepRequest JSON from a fixed file path (ideal for uniform auto-approve commands)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Shorthand zero-quoting action: UiaSetValue on `<ref>=<text>` (repeatable)
+        #[arg(long = "set")]
+        set_values: Vec<String>,
+        /// Shorthand zero-quoting action: UiaInvoke on `<ref>` (repeatable, runs after --set)
+        #[arg(long = "invoke")]
+        invoke_refs: Vec<String>,
+        /// Shorthand zero-quoting action: UiaSelect on `<ref>` (repeatable)
+        #[arg(long = "select")]
+        select_refs: Vec<String>,
+        /// Shorthand zero-quoting action: Click on `@eN` or `x,y` (repeatable)
+        #[arg(long = "click")]
+        click_targets: Vec<String>,
+        /// Max wait in ms for first reaction during smart settlement (default 180; use e.g. 900 for network/MUD)
+        #[arg(long)]
+        first_change_ms: Option<u64>,
+        /// Quiet duration in ms after last visual update before finishing settlement (default 40)
+        #[arg(long)]
+        quiet_ms: Option<u64>,
         /// Observe all tracked workspace processes and return cross-process causal deltas
         #[arg(short, long)]
         workspace: bool,
@@ -125,6 +152,27 @@ enum Command {
         /// Run visual-vs-geometry anomaly audit (blank surfaces + orphaned overlays)
         #[arg(long)]
         visual_audit: bool,
+        /// Override observation target for single-window step (e.g. hwnd:0x4A0874, title:WinTin26)
+        #[arg(long)]
+        target: Option<String>,
+        /// Capture target window even if occluded (PrintWindow + occluded smart settlement)
+        #[arg(long)]
+        occluded: bool,
+        /// Run native Windows OCR (with reading-order row stitching)
+        #[arg(long)]
+        ocr: bool,
+        /// Return only new/changed OCR lines since last observation
+        #[arg(long)]
+        ocr_diff: bool,
+        /// Window-relative sub-rect crop before OCR: x,y,w,h
+        #[arg(long)]
+        ocr_crop: Option<String>,
+        /// Skip UIA tree extraction on observe
+        #[arg(long)]
+        no_uia: bool,
+        /// Skip image capture/encode on observe
+        #[arg(long)]
+        no_image: bool,
         /// Print raw JSON instead of concise agent summary
         #[arg(long)]
         json: bool,
@@ -298,9 +346,13 @@ enum Command {
 }
 
 fn read_json_arg(raw: &str) -> Result<Value> {
-    let text = if let Some(path) = raw.strip_prefix('@') {
+    let trimmed = raw.trim();
+    let text = if let Some(path) = trimmed.strip_prefix('@') {
         fs::read_to_string(path.trim())
             .map_err(|e| anyhow!("Failed to read JSON payload file '{}': {e}", path.trim()))?
+    } else if !trimmed.starts_with('{') && !trimmed.starts_with('[') && std::path::Path::new(trimmed).is_file() {
+        fs::read_to_string(trimmed)
+            .map_err(|e| anyhow!("Failed to read JSON payload file '{}': {e}", trimmed))?
     } else {
         raw.to_string()
     };
@@ -357,6 +409,17 @@ fn parse_target_str(s: &str) -> Result<ObserveTarget> {
     Err(anyhow!(
         "Unrecognized target '{s}' (use foreground, desktop, monitor:N, title:..., proc:..., hwnd:..., ref:@eN, or rect:x,y,w,h)"
     ))
+}
+
+fn parse_rect_csv(s: &str) -> Result<Rect> {
+    let parts: Vec<i32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<i32>())
+        .collect::<std::result::Result<_, _>>()?;
+    if parts.len() != 4 {
+        return Err(anyhow!("Expected rect x,y,w,h, got '{s}'"));
+    }
+    Ok(Rect::new(parts[0], parts[1], parts[2], parts[3]))
 }
 
 fn parse_action_target(s: &str) -> Result<ActionTarget> {
@@ -439,10 +502,13 @@ fn main() -> Result<()> {
             max_width,
             occluded,
             ocr,
+            ocr_diff,
+            ocr_crop,
             no_uia,
             no_image,
             json: as_json,
         } => {
+            let parsed_crop = ocr_crop.as_deref().map(parse_rect_csv).transpose()?;
             let opts = ObserveOptions {
                 target: parse_target_str(target)?,
                 include_image: !*no_image,
@@ -460,7 +526,9 @@ fn main() -> Result<()> {
                 },
                 include_uia: !*no_uia,
                 ax_format: AxFormat::Compact,
-                include_ocr: *ocr,
+                include_ocr: *ocr || *ocr_diff,
+                ocr_crop: parsed_crop,
+                ocr_diff: *ocr_diff,
                 capture_occluded_window: *occluded,
                 ..Default::default()
             };
@@ -514,10 +582,12 @@ fn main() -> Result<()> {
                 if let Some(ax) = &obs.ax_compact {
                     print!("{ax}");
                 }
-                if let Some(o) = &obs.ocr {
+                if let Some(diff_txt) = &obs.ocr_diff_text {
+                    print!("{diff_txt}");
+                } else if let Some(o) = &obs.ocr {
                     println!("OCR ({} lines, {:.2}ms):", o.lines.len(), o.elapsed_us as f64 / 1000.0);
                     for l in &o.lines {
-                        println!("  \"{}\" ({},{})", l.text, l.rect.x, l.rect.y);
+                        println!("  {}", l.text);
                     }
                 }
             }
@@ -588,12 +658,63 @@ fn main() -> Result<()> {
         }
         Command::Step {
             json_payload,
+            file,
+            set_values,
+            invoke_refs,
+            select_refs,
+            click_targets,
+            first_change_ms,
+            quiet_ms,
             workspace,
             diff,
             visual_audit,
+            target,
+            occluded,
+            ocr,
+            ocr_diff,
+            ocr_crop,
+            no_uia,
+            no_image,
             json: as_json,
         } => {
-            let v: Value = read_json_arg(json_payload)?;
+            let mut shorthand_actions: Vec<Action> = Vec::new();
+            for sv in set_values {
+                let (r, val) = sv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--set expects <ref>=<text>, got '{sv}'"))?;
+                shorthand_actions.push(Action::UiaSetValue {
+                    ref_id: r.trim().to_string(),
+                    value: val.to_string(),
+                });
+            }
+            for ir in invoke_refs {
+                shorthand_actions.push(Action::UiaInvoke {
+                    ref_id: ir.trim().to_string(),
+                });
+            }
+            for sr in select_refs {
+                shorthand_actions.push(Action::UiaSelect {
+                    ref_id: sr.trim().to_string(),
+                });
+            }
+            for ct in click_targets {
+                shorthand_actions.push(Action::Click {
+                    target: parse_action_target(ct)?,
+                    button: MouseButton::Left,
+                    clicks: 1,
+                    duration_ms: 0,
+                });
+            }
+            let has_explicit_payload = file.is_some() || json_payload.is_some();
+            let v: Value = if let Some(path) = file {
+                let text = fs::read_to_string(path)
+                    .map_err(|e| anyhow!("Failed to read --file '{}': {e}", path.display()))?;
+                serde_json::from_str(&text)?
+            } else if let Some(raw) = json_payload {
+                read_json_arg(raw)?
+            } else {
+                serde_json::to_value(&shorthand_actions)?
+            };
             if *workspace {
                 let mut req: WorkspaceStepRequest = if v.is_array() {
                     WorkspaceStepRequest {
@@ -608,6 +729,16 @@ fn main() -> Result<()> {
                 } else {
                     serde_json::from_value(v)?
                 };
+                if has_explicit_payload && !shorthand_actions.is_empty() {
+                    req.actions.extend(shorthand_actions);
+                }
+                if let Some(fc) = first_change_ms {
+                    req.settle.first_change_timeout_ms = *fc;
+                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(fc.saturating_add(400));
+                }
+                if let Some(q) = quiet_ms {
+                    req.settle.quiet_ms = *q;
+                }
                 if *diff {
                     req.workspace.ax_format = AxFormat::Diff;
                 }
@@ -648,8 +779,39 @@ fn main() -> Result<()> {
                 } else {
                     serde_json::from_value(v)?
                 };
+                if has_explicit_payload && !shorthand_actions.is_empty() {
+                    req.actions.extend(shorthand_actions);
+                }
+                if let Some(fc) = first_change_ms {
+                    req.settle.first_change_timeout_ms = *fc;
+                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(fc.saturating_add(400));
+                }
+                if let Some(q) = quiet_ms {
+                    req.settle.quiet_ms = *q;
+                }
                 if *diff {
                     req.observe.ax_format = AxFormat::Diff;
+                }
+                if let Some(t) = target {
+                    req.observe.target = parse_target_str(t)?;
+                }
+                if *occluded {
+                    req.observe.capture_occluded_window = true;
+                }
+                if *ocr || *ocr_diff {
+                    req.observe.include_ocr = true;
+                }
+                if *ocr_diff {
+                    req.observe.ocr_diff = true;
+                }
+                if let Some(c) = ocr_crop {
+                    req.observe.ocr_crop = Some(parse_rect_csv(c)?);
+                }
+                if *no_uia {
+                    req.observe.include_uia = false;
+                }
+                if *no_image {
+                    req.observe.include_image = false;
                 }
                 let mut val = call_daemon_or_local(&cli, "step", serde_json::to_value(&req)?)?;
                 if let Some(img) = val
@@ -662,11 +824,30 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
                     let step: cubit::types::StepResult = serde_json::from_value(val)?;
+                    let t = &step.observation.timing;
+                    let ocr_fp = step
+                        .observation
+                        .ocr
+                        .as_ref()
+                        .and_then(|o| o.fast_path.as_deref())
+                        .unwrap_or("");
+                    let ocr_tag = if ocr_fp.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{ocr_fp}]")
+                    };
                     println!(
-                        "STEP actions={} settled={} state_changed={}",
+                        "STEP actions={} settled={} state_changed={} total={:.2}ms (act={:.2}ms first_chg={:?}ms settle={:.2}ms cap={:.2}ms ocr={:.2}ms{})",
                         step.actions.len(),
                         step.settled,
-                        step.state_changed
+                        step.state_changed,
+                        t.total_us as f64 / 1000.0,
+                        t.actions_us as f64 / 1000.0,
+                        t.first_change_us.map(|u| (u as f64 / 1000.0 * 10.0).round() / 10.0),
+                        t.settle_us as f64 / 1000.0,
+                        t.capture_us as f64 / 1000.0,
+                        t.ocr_us as f64 / 1000.0,
+                        ocr_tag,
                     );
                     for a in &step.actions {
                         println!(
@@ -684,6 +865,18 @@ fn main() -> Result<()> {
                     }
                     if let Some(ax) = &step.observation.ax_compact {
                         print!("{ax}");
+                    }
+                    if let Some(diff_txt) = &step.observation.ocr_diff_text {
+                        print!("{diff_txt}");
+                    } else if let Some(o) = &step.observation.ocr {
+                        println!(
+                            "OCR ({} lines, {:.2}ms):",
+                            o.lines.len(),
+                            o.elapsed_us as f64 / 1000.0
+                        );
+                        for l in &o.lines {
+                            println!("  {}", l.text);
+                        }
                     }
                 }
             }

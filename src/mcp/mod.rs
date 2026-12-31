@@ -291,7 +291,9 @@ fn format_observe_text(obs: &ObserveResult) -> String {
         s.push_str(&serde_json::to_string(tree).unwrap_or_default());
         s.push('\n');
     }
-    if let Some(ocr) = &obs.ocr {
+    if let Some(diff_txt) = &obs.ocr_diff_text {
+        s.push_str(diff_txt);
+    } else if let Some(ocr) = &obs.ocr {
         s.push_str(&format!(
             "OCR ({:.2}ms, {} lines):\n",
             ocr.elapsed_us as f64 / 1000.0,

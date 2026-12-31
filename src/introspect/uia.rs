@@ -1,8 +1,10 @@
 use crate::types::{AxNode, AxTreeSnapshot, Point, Rect, elapsed_us};
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, bounded};
+use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,21 +123,38 @@ enum UiaCommand {
 struct CachedRef {
     element: IUIAutomationElement,
     node: AxNode,
+    value_pattern: Option<IUIAutomationValuePattern>,
+    invoke_pattern: Option<IUIAutomationInvokePattern>,
 }
 
 /// Persistent dedicated MTA COM worker for ultra-fast, stall-proof UI Automation.
 pub struct UiaClient {
     tx: Sender<UiaCommand>,
+    /// Lock-free-friendly mirror of cached `@eN -> hwnd` so guardrail authorization checks
+    /// never incur cross-process COM RPCs before `UiaSetValue` / `UiaInvoke`.
+    ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 impl UiaClient {
     pub fn new() -> Self {
         let (tx, rx) = bounded::<UiaCommand>(64);
+        let ref_hwnd_cache = Arc::new(RwLock::new(HashMap::new()));
+        let worker_cache = Arc::clone(&ref_hwnd_cache);
         thread::Builder::new()
             .name("cubit-uia-mta".into())
-            .spawn(move || uia_worker_main(rx))
+            .spawn(move || uia_worker_main(rx, worker_cache))
             .expect("failed to spawn cubit-uia-mta thread");
-        Self { tx }
+        Self { tx, ref_hwnd_cache }
+    }
+
+    /// Sub-microsecond in-RAM lookup of a cached UIA ref's owning HWND (zero COM roundtrips).
+    pub fn lookup_ref_hwnd_cached(&self, ref_id: &str) -> Option<u64> {
+        let normalized = if ref_id.starts_with("@e") {
+            ref_id.to_string()
+        } else {
+            format!("@e{}", ref_id.trim_start_matches('e'))
+        };
+        self.ref_hwnd_cache.read().get(&normalized).copied()
     }
 
     /// Captures a cached UIA tree snapshot with hard wall-clock watchdog timeout so a hung
@@ -214,12 +233,12 @@ impl UiaClient {
     }
 }
 
-fn uia_worker_main(rx: Receiver<UiaCommand>) {
+fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    let state = match UiaWorkerState::new() {
+    let state = match UiaWorkerState::new(ref_hwnd_cache) {
         Ok(s) => Some(s),
         Err(e) => {
             warn!("Failed to initialize IUIAutomation on MTA worker: {e}");
@@ -307,10 +326,11 @@ struct UiaWorkerState {
     /// Per-HWND adaptive cost tracker to choose between Single-RPC `TreeScope_Subtree`
     /// and budgeted BFS `TreeScope_Children`.
     perf_hints: HashMap<u64, HwndPerfHint>,
+    ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 impl UiaWorkerState {
-    fn new() -> Result<Self> {
+    fn new(ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>) -> Result<Self> {
         // Prefer CUIAutomation8 (supports IUIAutomation2 transaction timeouts to prevent stalls!).
         let uia: IUIAutomation = unsafe {
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
@@ -343,6 +363,7 @@ impl UiaWorkerState {
             generation: AtomicU64::new(0),
             generations: VecDeque::with_capacity(4),
             perf_hints: HashMap::new(),
+            ref_hwnd_cache,
         })
     }
 
@@ -457,6 +478,8 @@ impl UiaWorkerState {
                         CachedRef {
                             element: elem.clone(),
                             node: node.clone(),
+                            value_pattern: None,
+                            invoke_pattern: None,
                         },
                     );
                 }
@@ -520,6 +543,17 @@ impl UiaWorkerState {
             }
         }
 
+        // Refresh the fast in-RAM ref->hwnd cache so pattern actions skip live COM queries.
+        {
+            let mut cache = self.ref_hwnd_cache.write();
+            cache.clear();
+            for (_, map) in &self.generations {
+                for (k, v) in map {
+                    cache.insert(k.clone(), v.node.hwnd);
+                }
+            }
+        }
+
         Ok(AxTreeSnapshot {
             generation,
             root_hwnd: opts.root_hwnd,
@@ -539,6 +573,20 @@ impl UiaWorkerState {
         };
         for (_, map) in self.generations.iter().rev() {
             if let Some(found) = map.get(&normalized) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn lookup_cached_ref_mut(&mut self, ref_id: &str) -> Option<&mut CachedRef> {
+        let normalized = if ref_id.starts_with("@e") {
+            ref_id.to_string()
+        } else {
+            format!("@e{}", ref_id.trim_start_matches('e'))
+        };
+        for (_, map) in self.generations.iter_mut().rev() {
+            if let Some(found) = map.get_mut(&normalized) {
                 return Some(found);
             }
         }
@@ -587,30 +635,44 @@ impl UiaWorkerState {
         })
     }
 
-    fn execute_pattern(&self, action: &UiaPatternAction) -> Result<String> {
+    fn execute_pattern(&mut self, action: &UiaPatternAction) -> Result<String> {
         unsafe {
             match action {
                 UiaPatternAction::Invoke { ref_id } => {
                     let c = self
-                        .lookup_cached_ref(ref_id)
+                        .lookup_cached_ref_mut(ref_id)
                         .ok_or_else(|| anyhow!("Ref '{ref_id}' not found"))?;
+                    if let Some(ref pat) = c.invoke_pattern {
+                        if pat.Invoke().is_ok() {
+                            return Ok(format!("Invoked {} \"{}\"", ref_id, c.node.name));
+                        }
+                        c.invoke_pattern = None;
+                    }
                     let pat: IUIAutomationInvokePattern = c
                         .element
                         .GetCurrentPatternAs(UIA_InvokePatternId)
                         .map_err(|e| anyhow!("Element '{ref_id}' does not support InvokePattern: {e}"))?;
                     pat.Invoke()?;
+                    c.invoke_pattern = Some(pat);
                     Ok(format!("Invoked {} \"{}\"", ref_id, c.node.name))
                 }
                 UiaPatternAction::SetValue { ref_id, value } => {
                     let c = self
-                        .lookup_cached_ref(ref_id)
+                        .lookup_cached_ref_mut(ref_id)
                         .ok_or_else(|| anyhow!("Ref '{ref_id}' not found"))?;
+                    let bstr = BSTR::from(value.as_str());
+                    if let Some(ref pat) = c.value_pattern {
+                        if pat.SetValue(&bstr).is_ok() {
+                            return Ok(format!("SetValue on {} \"{}\"", ref_id, c.node.name));
+                        }
+                        c.value_pattern = None;
+                    }
                     let pat: IUIAutomationValuePattern = c
                         .element
                         .GetCurrentPatternAs(UIA_ValuePatternId)
                         .map_err(|e| anyhow!("Element '{ref_id}' does not support ValuePattern: {e}"))?;
-                    let bstr = BSTR::from(value.as_str());
                     pat.SetValue(&bstr)?;
+                    c.value_pattern = Some(pat);
                     Ok(format!("SetValue on {} \"{}\"", ref_id, c.node.name))
                 }
                 UiaPatternAction::Toggle { ref_id } => {

@@ -9,7 +9,9 @@ use crate::capture::dxgi::DxgiManager;
 use crate::capture::encode::{
     RawFrame, compose_contact_sheet, diff_frames_bbox, encode_frame, fast_frame_hash,
 };
-use crate::capture::gdi::{capture_rect_gdi, capture_window_print};
+use crate::capture::gdi::{
+    capture_rect_gdi, capture_window_print, copy_cached_dib_pixels, print_window_hash_roi,
+};
 use crate::types::{
     BurstCaptureOptions, BurstCaptureResult, BurstFrame, PixelProbeResult, Rect, elapsed_us,
 };
@@ -235,6 +237,50 @@ impl CaptureEngine {
             bgra,
             seq,
             dirty_rects: vec![window_rect],
+            backend: "print_window",
+        })
+    }
+
+    /// Zero-allocation occluded-window `PrintWindow` + in-place ROI hash for high-frequency
+    /// settlement polling (ignores pixels outside `roi_rel` such as ticking clocks or button fades).
+    pub fn poll_window_occluded_hash(
+        &self,
+        hwnd: u64,
+        window_rect: Rect,
+        roi_rel: Option<Rect>,
+    ) -> Result<u64> {
+        print_window_hash_roi(hwnd, window_rect, roi_rel)
+    }
+
+    /// Materializes a `RawFrame` from the already-captured `ReusableDib` surface left hot by
+    /// `poll_window_occluded_hash`, optionally copying only `sub_rel` (window-local) to avoid
+    /// allocating a full-window buffer when only an OCR crop is needed.
+    pub fn extract_cached_occluded_frame(
+        &self,
+        window_rect: Rect,
+        sub_rel: Option<Rect>,
+    ) -> Option<RawFrame> {
+        let (rel_rect, bgra) = copy_cached_dib_pixels(window_rect.width, window_rect.height, sub_rel)?;
+        let hash = fast_frame_hash(&bgra);
+        let prev_hash = self.last_frame_hash.swap(hash, Ordering::AcqRel);
+        let seq = if prev_hash != hash {
+            self.frame_seq.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.frame_seq.load(Ordering::Acquire)
+        };
+        let screen_rect = Rect::new(
+            window_rect.x + rel_rect.x,
+            window_rect.y + rel_rect.y,
+            rel_rect.width,
+            rel_rect.height,
+        );
+        Some(RawFrame {
+            rect: screen_rect,
+            width: rel_rect.width as u32,
+            height: rel_rect.height as u32,
+            bgra,
+            seq,
+            dirty_rects: vec![screen_rect],
             backend: "print_window",
         })
     }

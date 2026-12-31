@@ -222,6 +222,8 @@ pub struct OcrResult {
     pub text: String,
     pub lines: Vec<OcrLine>,
     pub elapsed_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +358,14 @@ pub struct ObserveOptions {
     pub include_offscreen: bool,
     #[serde(default)]
     pub include_ocr: bool,
+    /// Optional window-relative sub-rectangle (`x,y,width,height` relative to capture rect)
+    /// to crop BEFORE running OCR (skips window chrome/margins and cuts OCR latency by ~50%).
+    #[serde(default)]
+    pub ocr_crop: Option<Rect>,
+    /// When true, computes `ocr_diff_text` containing ONLY new/changed OCR lines since the last
+    /// observation of this target (ideal for terminals, MUD clients, logs, and chat streams).
+    #[serde(default)]
+    pub ocr_diff: bool,
     /// Automatically fall back to Windows OCR if UIA returns sparse/empty nodes or times out.
     #[serde(default = "default_true")]
     pub auto_ocr_fallback: bool,
@@ -407,6 +417,8 @@ impl Default for ObserveOptions {
             uia_budget_ms: default_uia_budget_ms(),
             include_offscreen: false,
             include_ocr: false,
+            ocr_crop: None,
+            ocr_diff: false,
             auto_ocr_fallback: true,
             capture_occluded_window: false,
             include_events: true,
@@ -567,6 +579,8 @@ pub struct ObserveResult {
     pub ax_tree: Option<AxTreeSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr: Option<OcrResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_diff_text: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub events: Vec<DesktopEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
