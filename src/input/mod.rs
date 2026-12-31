@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use parking_lot::{Mutex, RwLock};
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -19,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_CONTROL, VK_MENU, VK_PAUSE,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL,
+    VK_LMENU, VK_LWIN, VK_MENU, VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_SPACE, VK_TAB,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
@@ -31,6 +33,7 @@ const WHEEL_DELTA: i32 = 120;
 /// batched single-syscall Unicode typing, post-move verification, and safety guardrails.
 pub struct InputController {
     guardrails: RwLock<GuardrailsConfig>,
+    guardrails_locked: AtomicBool,
     forensics: Arc<ProcessForensicsTracker>,
     /// Tracks where Cubit last intentionally positioned the cursor AND explicit pre-script idle host
     /// cursors (to avoid false positives when VM/RDP/Parsec drivers snap back to idle host coords).
@@ -51,6 +54,7 @@ impl InputController {
         init_dpi_awareness();
         Self {
             guardrails: RwLock::new(GuardrailsConfig::default()),
+            guardrails_locked: AtomicBool::new(false),
             forensics,
             last_agent_cursor: Mutex::new(None),
             idle_host_cursors: Mutex::new(Vec::new()),
@@ -136,14 +140,125 @@ impl InputController {
 
     pub fn get_guardrails(&self) -> GuardrailsConfig {
         let mut g = self.guardrails.read().clone();
+        g.locked = self.guardrails_locked.load(Ordering::Acquire);
         if Self::check_kill_hotkey() {
             g.kill_switch_tripped = true;
         }
         g
     }
 
-    pub fn set_guardrails(&self, cfg: GuardrailsConfig) {
-        *self.guardrails.write() = cfg;
+    pub fn is_guardrails_locked(&self) -> bool {
+        self.guardrails_locked.load(Ordering::Acquire)
+    }
+
+    /// Permanently locks guardrails for the lifetime of this process (one-way latch).
+    pub fn lock_guardrails(&self) {
+        let mut g = self.guardrails.write();
+        g.locked = true;
+        self.guardrails_locked.store(true, Ordering::Release);
+    }
+
+    /// Updates guardrails unless permanently locked. If `cfg.locked` is true, applies `cfg` and
+    /// immediately engages the irreversible one-way lock (also enforcing fail-closed auth).
+    pub fn set_guardrails(&self, mut cfg: GuardrailsConfig) -> Result<GuardrailsConfig> {
+        if self.guardrails_locked.load(Ordering::Acquire) {
+            return Err(anyhow!(
+                "Guardrails are LOCKED for the lifetime of this daemon; restart daemon to change authorization policy"
+            ));
+        }
+        let engage_lock = cfg.locked;
+        if engage_lock {
+            cfg.require_authorization = true;
+        }
+        *self.guardrails.write() = cfg.clone();
+        if engage_lock {
+            self.guardrails_locked.store(true, Ordering::Release);
+        }
+        Ok(cfg)
+    }
+
+    /// Lightweight boolean check used by read-only window/event filters (`restrict_observe_to_authorized`).
+    pub fn is_hwnd_authorized(&self, target_hwnd: u64) -> bool {
+        if target_hwnd == 0 {
+            return false;
+        }
+        let cfg = self.guardrails.read().clone();
+        let Some(info) = auth_info_for_hwnd(target_hwnd) else {
+            return false;
+        };
+        let title = if cfg.authorized_title_patterns.is_empty() {
+            String::new()
+        } else {
+            get_window_title(windows::Win32::Foundation::HWND(
+                info.root_hwnd as *mut std::ffi::c_void,
+            ))
+        };
+        self.is_auth_info_authorized(&cfg, &info, &title)
+    }
+
+    /// Lightweight PID authorization check used to filter WinEvents when `restrict_observe_to_authorized` is active.
+    pub fn is_pid_authorized(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let cfg = self.guardrails.read().clone();
+        let has_explicit_rules = Self::has_explicit_auth_rules(&cfg);
+        if !cfg.require_authorization && !has_explicit_rules {
+            return true;
+        }
+        if !has_explicit_rules {
+            return false;
+        }
+        if cfg.allowed_pid == Some(pid) || cfg.authorized_pids.contains(&pid) {
+            return true;
+        }
+        if cfg.include_child_processes {
+            let mut root_pids = cfg.authorized_pids.clone();
+            if let Some(p) = cfg.allowed_pid {
+                root_pids.push(p);
+            }
+            if !root_pids.is_empty() && self.forensics.is_pid_in_tree(pid, &root_pids) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Validates that a key combination (including any currently held modifier keys) is not a
+    /// blocked OS shell-escape shortcut (`Win+*`, `Ctrl+Esc`, `Ctrl+Shift+Esc`, `Alt+Tab`,
+    /// `Alt+Esc`, `Alt+F4`, `Alt+Space`) when `cfg.block_os_shortcuts` is enabled.
+    fn validate_key_specs_allowed(&self, cfg: &GuardrailsConfig, specs: &[KeySpec], label: &str) -> Result<()> {
+        if !cfg.block_os_shortcuts {
+            return Ok(());
+        }
+        let held = self.held_keys.lock();
+        let all_vks = |pred: &dyn Fn(VIRTUAL_KEY) -> bool| -> bool {
+            specs.iter().any(|s| pred(s.vk)) || held.iter().any(|s| pred(s.vk))
+        };
+        let has_win = all_vks(&|vk| vk == VK_LWIN || vk == VK_RWIN);
+        if has_win {
+            return Err(anyhow!(
+                "Guardrail blocked OS shortcut '{label}': Windows key chords are disabled (block_os_shortcuts=true)"
+            ));
+        }
+        let has_ctrl = all_vks(&|vk| vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL);
+        let has_alt = all_vks(&|vk| vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU);
+        let has_esc = all_vks(&|vk| vk == VK_ESCAPE);
+        let has_tab = all_vks(&|vk| vk == VK_TAB);
+        let has_f4 = all_vks(&|vk| vk == VK_F4);
+        let has_space = all_vks(&|vk| vk == VK_SPACE);
+
+        if has_ctrl && has_esc {
+            return Err(anyhow!(
+                "Guardrail blocked OS shortcut '{label}': Ctrl+Esc / Task Manager chords are disabled (block_os_shortcuts=true)"
+            ));
+        }
+        if has_alt && (has_tab || has_esc || has_f4 || has_space) {
+            return Err(anyhow!(
+                "Guardrail blocked OS shortcut '{label}': Alt+Tab/Esc/F4/Space window-escape chords are disabled (block_os_shortcuts=true)"
+            ));
+        }
+        Ok(())
     }
 
     /// Detects emergency user kill-switch (`Ctrl+Alt+Pause`) at any instant.
@@ -858,10 +973,11 @@ impl InputController {
 
     pub fn press_key_chord(&self, chord: &str, repeat: u32) -> Result<Option<String>> {
         let cfg = self.enforce_guardrails(None)?;
+        let specs = parse_key_chord(chord)?;
+        self.validate_key_specs_allowed(&cfg, &specs, chord)?;
         if cfg.dry_run {
             return Ok(Some(format!("dry_run: press_key {chord} x{repeat}")));
         }
-        let specs = parse_key_chord(chord)?;
         let count = repeat.clamp(1, 50);
         for i in 0..count {
             let mut batch = Vec::with_capacity(specs.len() * 2);
@@ -923,6 +1039,7 @@ impl InputController {
                 }
             } else {
                 let specs = parse_key_chord(raw)?;
+                self.validate_key_specs_allowed(&cfg, &specs, raw)?;
                 for &s in &specs {
                     batch.push(Self::key_input(s, false));
                 }
@@ -941,10 +1058,11 @@ impl InputController {
 
     pub fn key_down(&self, key: &str) -> Result<Option<String>> {
         let cfg = self.enforce_guardrails(None)?;
+        let spec = parse_single_key(key)?;
+        self.validate_key_specs_allowed(&cfg, &[spec], key)?;
         if cfg.dry_run {
             return Ok(Some(format!("dry_run: key_down {key}")));
         }
-        let spec = parse_single_key(key)?;
         Self::send_inputs(&[Self::key_input(spec, false)])?;
         {
             let mut hk = self.held_keys.lock();
@@ -966,5 +1084,65 @@ impl InputController {
             .lock()
             .retain(|s| !(s.vk == spec.vk && s.scan == spec.scan));
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guardrails_lock_is_irreversible_and_blocks_os_shortcuts() {
+        let ctrl = InputController::new();
+        let locked_cfg = GuardrailsConfig {
+            require_authorization: true,
+            authorized_pids: vec![999_999],
+            block_os_shortcuts: true,
+            restrict_observe_to_authorized: true,
+            locked: true,
+            dry_run: true,
+            ..Default::default()
+        };
+        let applied = ctrl.set_guardrails(locked_cfg).expect("initial lock succeeds");
+        assert!(applied.locked);
+        assert!(ctrl.is_guardrails_locked());
+
+        // Attempting to clear or widen guardrails after lock MUST fail deterministically.
+        assert!(ctrl.set_guardrails(GuardrailsConfig::default()).is_err());
+        assert!(ctrl
+            .set_guardrails(GuardrailsConfig {
+                authorized_pids: vec![999_999, 1],
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(ctrl.get_guardrails().authorized_pids, vec![999_999]);
+
+        // OS shell-escape shortcuts must be rejected when block_os_shortcuts=true.
+        let cfg = ctrl.get_guardrails();
+        for blocked in [
+            "Win+R",
+            "Win+E",
+            "Win",
+            "Ctrl+Esc",
+            "Ctrl+Shift+Esc",
+            "Alt+Tab",
+            "Alt+Esc",
+            "Alt+F4",
+            "Alt+Space",
+        ] {
+            let specs = parse_key_chord(blocked).unwrap();
+            assert!(
+                ctrl.validate_key_specs_allowed(&cfg, &specs, blocked).is_err(),
+                "expected {blocked} to be blocked"
+            );
+        }
+        // Normal application shortcuts must still be allowed.
+        for allowed in ["Ctrl+C", "Ctrl+V", "Ctrl+A", "Enter", "Tab", "Escape", "F5"] {
+            let specs = parse_key_chord(allowed).unwrap();
+            assert!(
+                ctrl.validate_key_specs_allowed(&cfg, &specs, allowed).is_ok(),
+                "expected {allowed} to remain allowed"
+            );
+        }
     }
 }

@@ -164,8 +164,8 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
         "get_guardrails" => Ok(serde_json::to_value(engine.get_guardrails())?),
         "set_guardrails" => {
             let cfg: GuardrailsConfig = serde_json::from_value(params)?;
-            engine.set_guardrails(cfg.clone());
-            Ok(serde_json::to_value(cfg)?)
+            let applied = engine.try_set_guardrails(cfg)?;
+            Ok(serde_json::to_value(applied)?)
         }
         "flight_recorder" => {
             let action = params
@@ -192,6 +192,11 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
             }
         }
         "launch_mystery" => {
+            if engine.is_guardrails_locked() {
+                return Err(anyhow!(
+                    "launch_mystery is blocked while daemon guardrails are locked"
+                ));
+            }
             let level = params.get("level").and_then(|v| v.as_u64()).unwrap_or(3) as u8;
             Ok(serde_json::to_value(launch_mystery_session(level)?)?)
         }
@@ -203,6 +208,11 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
             Ok(serde_json::to_value(query_mystery_status(bus)?)?)
         }
         "mystery_stop" => {
+            if engine.is_guardrails_locked() {
+                return Err(anyhow!(
+                    "mystery_stop is blocked while daemon guardrails are locked"
+                ));
+            }
             let bus = params
                 .get("bus")
                 .and_then(|v| v.as_str())

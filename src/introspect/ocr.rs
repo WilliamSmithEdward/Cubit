@@ -117,10 +117,18 @@ pub fn compute_row_signatures(frame: &RawFrame) -> (Vec<u64>, Vec<RowSignature>)
 
         let mut ink_mask = 0u64;
         let mut luma64 = [0u8; 64];
-        if w > 0 {
+        // Exclude narrow right-edge scrollbar gutter (~18-24px on wide frames) from scroll
+        // signatures so a moving scrollbar thumb never defeats vertical scroll detection,
+        // while keeping full width in `exact_hash` for pixel-exact cache hits.
+        let sig_w = if w >= 300 {
+            w.saturating_sub(24.min(w / 16))
+        } else {
+            w
+        };
+        if sig_w > 0 {
             for b in 0..64usize {
-                let x0 = (b * w) / 64;
-                let x1 = (((b + 1) * w) / 64).max(x0 + 1).min(w);
+                let x0 = (b * sig_w) / 64;
+                let x1 = (((b + 1) * sig_w) / 64).max(x0 + 1).min(sig_w);
                 let step = ((x1 - x0) / 4).max(1);
                 let mut sum_luma = 0u32;
                 let mut cnt = 0u32;
@@ -324,19 +332,21 @@ fn recognize_frame_trimmed(frame: &RawFrame) -> Result<OcrResult> {
 enum VerticalScroll {
     Up {
         dy: usize,
+        static_top: usize,
         overlap_end: usize,
         first_mismatch_in_overlap: Option<usize>,
     },
     Down {
         dy: usize,
+        static_bot: usize,
         overlap_start: usize,
         last_mismatch_in_overlap: Option<usize>,
     },
 }
 
 /// Detects vertical scroll shift between `prev_sigs` and `cur_sigs` in ~50us, tolerating
-/// DirectWrite/ClearType fractional-DPI subpixel shifts (+-1px rounding) while verifying
-/// 64-bucket perceptual luma consistency across the entire overlapping region.
+/// DirectWrite/ClearType fractional-DPI subpixel shifts (+-1px rounding), static top/bottom
+/// headers/footers (tab strips, toolbars, borders, status bars), and right-edge scrollbars.
 fn detect_vertical_scroll(
     prev: &[RowSignature],
     cur: &[RowSignature],
@@ -345,19 +355,44 @@ fn detect_vertical_scroll(
     if prev.len() != h || h < 64 {
         return None;
     }
+
+    // Detect any unchanged static top header band (e.g. window chrome, tab bar, column header)
+    // and static bottom footer band (status bar, input border) up to 30% of height so static
+    // chrome included in loose crops never causes a false mismatch at y=0 or y=h-1.
+    let max_static = (h * 3) / 10;
+    let mut static_top = 0usize;
+    while static_top < max_static && rows_perceptually_match(&cur[static_top], &prev[static_top]) {
+        static_top += 1;
+    }
+    let mut static_bot = h;
+    while static_bot > h.saturating_sub(max_static)
+        && static_bot > static_top + 64
+        && rows_perceptually_match(&cur[static_bot - 1], &prev[static_bot - 1])
+    {
+        static_bot -= 1;
+    }
+
+    let body_h = static_bot.saturating_sub(static_top);
+    if body_h < 64 {
+        return None;
+    }
+
     const ANCHOR_H: usize = 18;
-    // Collect up to 3 well-spaced distinctive text-bearing anchor bands (upper, middle, lower)
+    // Collect up to 3 well-spaced distinctive text-bearing anchor bands inside [static_top..static_bot]
     // so both large scroll-ups (overlap at top) and large scroll-downs (overlap at bottom)
-    // always hit an overlapping anchor.
+    // always hit an overlapping anchor outside static headers/footers.
     let mut anchors: Vec<usize> = Vec::with_capacity(3);
     let zones = [
-        (h / 12, h / 3),
-        (h / 3, (h * 2) / 3),
-        ((h * 2) / 3, h.saturating_sub(ANCHOR_H)),
+        (static_top + body_h / 12, static_top + body_h / 3),
+        (static_top + body_h / 3, static_top + (body_h * 2) / 3),
+        (
+            static_top + (body_h * 2) / 3,
+            static_bot.saturating_sub(ANCHOR_H),
+        ),
     ];
     for (z_start, z_end) in zones {
         let mut y = z_start;
-        let limit = z_end.min(h.saturating_sub(ANCHOR_H));
+        let limit = z_end.min(static_bot.saturating_sub(ANCHOR_H));
         while y <= limit {
             let mut distinct_rows = HashSet::with_capacity(ANCHOR_H);
             let mut inked = 0usize;
@@ -379,26 +414,25 @@ fn detect_vertical_scroll(
         return None;
     }
 
-    // Compute active vertical ink bounds of `prev` so unused empty margins at the bottom
-    // (common in terminals/chats) are not miscounted against newly scrolled-in text!
-    let prev_active_top = prev
-        .iter()
-        .position(|s| s.ink_mask != 0)
-        .unwrap_or(0)
-        .saturating_sub(4);
-    let prev_active_bot = prev
-        .iter()
-        .rposition(|s| s.ink_mask != 0)
-        .map(|y| (y + 5).min(h))
-        .unwrap_or(h);
+    // Compute active vertical ink bounds of `prev` inside [static_top..static_bot] so unused empty
+    // margins at the bottom (common in terminals/chats) are not miscounted against newly scrolled-in text!
+    let prev_active_top = (static_top..static_bot)
+        .find(|&y| prev[y].ink_mask != 0)
+        .unwrap_or(static_top)
+        .saturating_sub(4)
+        .max(static_top);
+    let prev_active_bot = (static_top..static_bot)
+        .rev()
+        .find(|&y| prev[y].ink_mask != 0)
+        .map(|y| (y + 5).min(static_bot))
+        .unwrap_or(static_bot);
 
     for a_y in anchors {
-        // Scan `prev` for a perceptually matching anchor at offset `p_y != a_y`.
-        for p_y in 0..=(h - ANCHOR_H) {
+        // Scan `prev` inside [static_top..=static_bot - ANCHOR_H] for a matching anchor at p_y != a_y.
+        for p_y in static_top..=(static_bot - ANCHOR_H) {
             if p_y == a_y {
                 continue;
             }
-            // Fast bitmask pre-filter on anchor rows.
             let mut anchor_hits = 0usize;
             let mut anchor_ok = true;
             for k in 0..ANCHOR_H {
@@ -416,16 +450,15 @@ fn detect_vertical_scroll(
             if p_y > a_y {
                 // Content scrolled UP by dy pixels (new lines appeared at bottom).
                 let raw_dy = p_y - a_y;
-                if raw_dy < 8 || raw_dy + 40 > prev_active_bot {
+                if raw_dy < 8 || static_top + raw_dy + 40 > prev_active_bot {
                     continue;
                 }
-                // Refine across raw_dy-1..=raw_dy+1 maximizing exact zero-offset perceptual matches
-                // so +-1px fractional-DPI tolerance never introduces a 1px systematic drift.
                 let mut dy = raw_dy;
                 let mut best_exact = 0usize;
-                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(prev_active_bot.saturating_sub(40)) {
-                    let ov = prev_active_bot - cand;
-                    let exact = (0..ov)
+                let max_cand = prev_active_bot.saturating_sub(static_top + 40);
+                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(max_cand) {
+                    let ov_end = prev_active_bot - cand;
+                    let exact = (static_top..ov_end)
                         .filter(|&r| rows_perceptually_match(&cur[r], &prev[r + cand]))
                         .count();
                     if exact > best_exact {
@@ -433,39 +466,45 @@ fn detect_vertical_scroll(
                         dy = cand;
                     }
                 }
-                let overlap = prev_active_bot - dy;
+                let ov_end = prev_active_bot - dy;
+                let ov_len = ov_end.saturating_sub(static_top);
+                if ov_len < 40 {
+                    continue;
+                }
                 let mut matched = 0usize;
                 let mut consec_miss = 0usize;
                 let mut first_mismatch: Option<usize> = None;
-                for r in 0..overlap {
+                for r in static_top..ov_end {
                     if row_matches_near(&cur[r], prev, r + dy) {
                         matched += 1;
                         consec_miss = 0;
-                    } else if r + 6 < overlap {
+                    } else if r + 6 < ov_end {
                         consec_miss += 1;
                         if consec_miss >= 3 && first_mismatch.is_none() {
                             first_mismatch = Some(r.saturating_sub(2));
                         }
                     }
                 }
-                if matched * 100 >= overlap * 90 {
+                if matched * 100 >= ov_len * 90 {
                     return Some(VerticalScroll::Up {
                         dy,
-                        overlap_end: overlap,
+                        static_top,
+                        overlap_end: ov_end,
                         first_mismatch_in_overlap: first_mismatch,
                     });
                 }
             } else {
                 // Content scrolled DOWN by dy pixels (new lines appeared at top).
                 let raw_dy = a_y - p_y;
-                if raw_dy < 8 || prev_active_top + raw_dy + 40 > h {
+                if raw_dy < 8 || prev_active_top + raw_dy + 40 > static_bot {
                     continue;
                 }
                 let mut dy = raw_dy;
                 let mut best_exact = 0usize;
-                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(h.saturating_sub(prev_active_top + 40)) {
+                let max_cand = static_bot.saturating_sub(prev_active_top + 40);
+                for cand in raw_dy.saturating_sub(1)..=(raw_dy + 1).min(max_cand) {
                     let ov_start = prev_active_top + cand;
-                    let exact = (ov_start..h)
+                    let exact = (ov_start..static_bot)
                         .filter(|&r| rows_perceptually_match(&cur[r], &prev[r - cand]))
                         .count();
                     if exact > best_exact {
@@ -474,11 +513,14 @@ fn detect_vertical_scroll(
                     }
                 }
                 let ov_start = prev_active_top + dy;
-                let overlap = h - ov_start;
+                let ov_len = static_bot.saturating_sub(ov_start);
+                if ov_len < 40 {
+                    continue;
+                }
                 let mut matched = 0usize;
                 let mut consec_miss = 0usize;
                 let mut last_mismatch: Option<usize> = None;
-                for r in ov_start..h {
+                for r in ov_start..static_bot {
                     if row_matches_near(&cur[r], prev, r - dy) {
                         matched += 1;
                         consec_miss = 0;
@@ -489,9 +531,10 @@ fn detect_vertical_scroll(
                         }
                     }
                 }
-                if matched * 100 >= overlap * 90 {
+                if matched * 100 >= ov_len * 90 {
                     return Some(VerticalScroll::Down {
                         dy,
+                        static_bot,
                         overlap_start: ov_start,
                         last_mismatch_in_overlap: last_mismatch,
                     });
@@ -560,11 +603,12 @@ pub fn recognize_frame_incremental(
                 return Ok((res, cache));
             }
 
-            // Fast Path 1: Vertical scroll shift (DirectWrite/fractional-DPI tolerant).
+            // Fast Path 1: Vertical scroll shift (DirectWrite/fractional-DPI & static-chrome tolerant).
             if let Some(scroll) = detect_vertical_scroll(&prev.row_sigs, &cur_sigs) {
                 match scroll {
                     VerticalScroll::Up {
                         dy,
+                        static_top,
                         overlap_end,
                         first_mismatch_in_overlap,
                     } => {
@@ -573,12 +617,20 @@ pub fn recognize_frame_incremental(
                             None => overlap_end,
                         } as i32;
 
-                        if clean_limit >= 24 {
+                        if clean_limit - (static_top as i32) >= 24 {
                             let mut kept = Vec::new();
+                            let st_i32 = static_top as i32;
                             for l in &prev.result.lines {
-                                let local_top = (l.rect.y - frame.rect.y) - dy as i32;
+                                let orig_top = l.rect.y - frame.rect.y;
+                                let orig_bot = orig_top + l.rect.height;
+                                // Preserve any static header lines above `static_top` unshifted.
+                                if st_i32 > 0 && orig_bot <= st_i32 - 2 {
+                                    kept.push(l.clone());
+                                    continue;
+                                }
+                                let local_top = orig_top - dy as i32;
                                 let local_bot = local_top + l.rect.height;
-                                if local_top >= 0 && local_bot <= clean_limit - 2 {
+                                if local_top >= st_i32 && local_bot <= clean_limit - 2 {
                                     kept.push(shift_ocr_line(l.clone(), -(dy as i32)));
                                 }
                             }
@@ -586,9 +638,9 @@ pub fn recognize_frame_incremental(
                                 .iter()
                                 .map(|l| l.rect.bottom() - frame.rect.y)
                                 .max()
-                                .unwrap_or(0)
+                                .unwrap_or(st_i32)
                                 .min(clean_limit)
-                                .max(0) as usize;
+                                .max(st_i32) as usize;
                             let strip_h = h.saturating_sub(strip_y0);
                             if strip_h > 0 && strip_h * 100 < h * 85 {
                                 let strip_abs = Rect::new(
@@ -612,8 +664,8 @@ pub fn recognize_frame_incremental(
                                         lines,
                                         elapsed_us: elapsed_us(start),
                                         fast_path: Some(format!(
-                                            "scroll_up(dy={},strip={}x{},inner={})",
-                                            dy, strip_frame.width, strip_frame.height, inner
+                                            "scroll_up(dy={},st={},strip={}x{},inner={})",
+                                            dy, static_top, strip_frame.width, strip_frame.height, inner
                                         )),
                                     };
                                     let cache = OcrFrameCache {
@@ -631,30 +683,38 @@ pub fn recognize_frame_incremental(
                     }
                     VerticalScroll::Down {
                         dy,
+                        static_bot,
                         overlap_start,
                         last_mismatch_in_overlap,
                     } => {
                         let clean_start = match last_mismatch_in_overlap {
-                            Some(m) => (m + 14).max(overlap_start).min(h),
+                            Some(m) => (m + 14).max(overlap_start).min(static_bot),
                             None => overlap_start,
                         } as i32;
 
-                        if (h as i32 - clean_start) >= 24 {
+                        let sb_i32 = static_bot as i32;
+                        if (sb_i32 - clean_start) >= 24 {
                             let mut kept = Vec::new();
                             for l in &prev.result.lines {
-                                let local_top = (l.rect.y - frame.rect.y) + dy as i32;
+                                let orig_top = l.rect.y - frame.rect.y;
+                                if sb_i32 < h as i32 && orig_top >= sb_i32 + 2 {
+                                    kept.push(l.clone());
+                                    continue;
+                                }
+                                let local_top = orig_top + dy as i32;
                                 let local_bot = local_top + l.rect.height;
-                                if local_top >= clean_start + 2 && local_bot <= h as i32 {
+                                if local_top >= clean_start + 2 && local_bot <= sb_i32 {
                                     kept.push(shift_ocr_line(l.clone(), dy as i32));
                                 }
                             }
                             let strip_y1 = kept
                                 .iter()
+                                .filter(|l| l.rect.y - frame.rect.y < sb_i32)
                                 .map(|l| l.rect.y - frame.rect.y)
                                 .min()
-                                .unwrap_or(h as i32)
+                                .unwrap_or(sb_i32)
                                 .max(clean_start)
-                                .min(h as i32) as usize;
+                                .min(sb_i32) as usize;
                             if strip_y1 > 0 && strip_y1 * 100 < h * 85 {
                                 let strip_abs = Rect::new(
                                     frame.rect.x,
@@ -677,8 +737,8 @@ pub fn recognize_frame_incremental(
                                         lines,
                                         elapsed_us: elapsed_us(start),
                                         fast_path: Some(format!(
-                                            "scroll_down(dy={},strip={}x{},inner={})",
-                                            dy, strip_frame.width, strip_frame.height, inner
+                                            "scroll_down(dy={},sb={},strip={}x{},inner={})",
+                                            dy, static_bot, strip_frame.width, strip_frame.height, inner
                                         )),
                                     };
                                     let cache = OcrFrameCache {
@@ -798,6 +858,26 @@ pub fn recognize_frame_incremental(
     Ok((res, cache))
 }
 
+/// Strips ASCII control characters and Unicode bidi/zero-width spoofing codepoints from
+/// untrusted screen-captured OCR text before returning it to an agent.
+pub fn sanitize_ocr_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            if (u <= 0x1F && c != '\n' && c != '\t') || u == 0x7F {
+                return false;
+            }
+            if matches!(
+                u,
+                0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+            ) {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Runs native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`) directly on a captured BGRA frame,
 /// caching the WinRT engine across calls and stitching column-fragmented monospace/terminal lines
 /// back into clean left-to-right, top-to-bottom reading order.
@@ -894,7 +974,7 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
     let mut raw_lines = Vec::with_capacity(line_count as usize);
     for li in 0..line_count {
         let wl = win_lines.GetAt(li)?;
-        let line_text = wl.Text()?.to_string();
+        let line_text = sanitize_ocr_text(&wl.Text()?.to_string());
         let win_words = wl.Words()?;
         let word_count = win_words.Size()?;
         let mut words = Vec::with_capacity(word_count as usize);
@@ -902,7 +982,7 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
 
         for wi in 0..word_count {
             let ww = win_words.GetAt(wi)?;
-            let word_text = ww.Text()?.to_string();
+            let word_text = sanitize_ocr_text(&ww.Text()?.to_string());
             let br = ww.BoundingRect()?;
             let rect = Rect::new(
                 frame.rect.x + br.X.round() as i32,
@@ -1002,9 +1082,75 @@ fn stitch_ocr_rows(mut raw: Vec<OcrLine>) -> Vec<OcrLine> {
     stitched
 }
 
-/// Extracts ONLY the newly appeared/changed OCR lines relative to `prev`, detecting scrolling
-/// terminal/log suffix-prefix overlap first so prompt-sentinels and watch triggers never fire
-/// on older scrolled lines.
+/// Normalizes an OCR line for jitter-tolerant comparison by stripping punctuation/spaces
+/// and folding common WinRT monospace confusables (`0`/`@` -> `o`, `1`/`i`/`l` -> `l`).
+fn ocr_norm_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let lc = c.to_ascii_lowercase();
+        let mapped = match lc {
+            '0' | '@' => 'o',
+            '1' | 'i' => 'l',
+            'a'..='z' | '2'..='9' => lc,
+            _ => continue,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Fast bigram Dice similarity check (`min_pct` in `0..=100`) between two normalized OCR lines.
+/// Tolerates 1-2 character WinRT glyph jitter (e.g. `14914` vs `1491-1`, `small` vs `smalt`)
+/// without confusing genuinely distinct lines.
+fn ocr_lines_similar(a: &str, b: &str, min_pct: usize) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_l = ab.len().min(bb.len());
+    let max_l = ab.len().max(bb.len());
+    if max_l < 6 {
+        return false;
+    }
+    if min_l * 100 < max_l * min_pct.saturating_sub(8) {
+        return false;
+    }
+    let na = ab.len() - 1;
+    let nb = bb.len() - 1;
+    let mut ga: Vec<u16> = Vec::with_capacity(na);
+    let mut gb: Vec<u16> = Vec::with_capacity(nb);
+    for w in ab.windows(2) {
+        ga.push(((w[0] as u16) << 8) | (w[1] as u16));
+    }
+    for w in bb.windows(2) {
+        gb.push(((w[0] as u16) << 8) | (w[1] as u16));
+    }
+    ga.sort_unstable();
+    gb.sort_unstable();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut shared = 0usize;
+    while i < ga.len() && j < gb.len() {
+        if ga[i] == gb[j] {
+            shared += 1;
+            i += 1;
+            j += 1;
+        } else if ga[i] < gb[j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    shared * 200 >= (na + nb) * min_pct
+}
+
+/// Extracts ONLY the newly appeared/changed OCR lines relative to `prev`, detecting static top
+/// headers and scrolling terminal/log suffix-prefix overlap with OCR-jitter tolerance first,
+/// then falling back to counted multiset subtraction so newly repeated lines are NEVER swallowed.
 pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, usize) {
     if cur.is_empty() {
         return (Vec::new(), 0);
@@ -1013,22 +1159,30 @@ pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, 
         return (cur.to_vec(), 0);
     }
 
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
-    let prev_n: Vec<String> = prev.iter().map(|s| norm(s)).collect();
-    let cur_n: Vec<String> = cur.iter().map(|s| norm(s)).collect();
+    let prev_n: Vec<String> = prev.iter().map(|s| ocr_norm_key(s)).collect();
+    let cur_n: Vec<String> = cur.iter().map(|s| ocr_norm_key(s)).collect();
 
-    let max_k = prev_n.len().min(cur_n.len());
+    // 1. Skip any static unchanged top prefix (e.g. window headers or non-scrolling top lines).
+    let mut prefix_match = 0usize;
+    let min_len = prev_n.len().min(cur_n.len());
+    while prefix_match < min_len && ocr_lines_similar(&prev_n[prefix_match], &cur_n[prefix_match], 88) {
+        prefix_match += 1;
+    }
+    if prefix_match == prev_n.len() {
+        // Pure append into empty bottom space (or identical screen).
+        return (cur[prefix_match..].to_vec(), prefix_match);
+    }
+
+    // 2. Scroll-aligned suffix-prefix overlap on the dynamic body after `prefix_match`.
+    let p_rem = &prev_n[prefix_match..];
+    let c_rem = &cur_n[prefix_match..];
+    let max_k = p_rem.len().min(c_rem.len());
     let mut best_overlap = 0usize;
     for k in (2..=max_k).rev() {
-        let matches = prev_n[prev_n.len() - k..]
+        let matches = p_rem[p_rem.len() - k..]
             .iter()
-            .zip(cur_n[..k].iter())
-            .filter(|(a, b)| a == b && !a.is_empty())
+            .zip(c_rem[..k].iter())
+            .filter(|(a, b)| ocr_lines_similar(a, b, 78))
             .count();
         if matches * 10 >= k * 8 {
             best_overlap = k;
@@ -1037,22 +1191,50 @@ pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, 
     }
 
     if best_overlap > 0 {
-        return (cur[best_overlap..].to_vec(), best_overlap);
+        let kept = prefix_match + best_overlap;
+        return (cur[kept..].to_vec(), kept);
     }
 
-    // Also handle 1-line overlap when only a single line remains visible after a huge jump.
-    if !prev_n.is_empty() && !cur_n.is_empty() && !cur_n[0].is_empty() && prev_n.last() == Some(&cur_n[0]) {
-        return (cur[1..].to_vec(), 1);
+    // Single-line boundary overlap after a large scroll jump.
+    if !p_rem.is_empty()
+        && !c_rem.is_empty()
+        && c_rem[0].len() >= 10
+        && ocr_lines_similar(p_rem.last().unwrap(), &c_rem[0], 90)
+    {
+        let kept = prefix_match + 1;
+        return (cur[kept..].to_vec(), kept);
     }
 
-    let prev_set: HashSet<&str> = prev_n.iter().map(|s| s.as_str()).collect();
-    let added: Vec<String> = cur
-        .iter()
-        .zip(cur_n.iter())
-        .filter(|(_, cn)| !cn.is_empty() && !prev_set.contains(cn.as_str()))
-        .map(|(orig, _)| orig.clone())
-        .collect();
-    (added, 0)
+    // 3. Non-scrolling fallback: counted multiset subtraction (preserves newly repeated lines!).
+    let mut used = vec![false; prev_n.len()];
+    for i in 0..prefix_match {
+        used[i] = true;
+    }
+    let mut added = Vec::new();
+    for (idx, cn) in cur_n.iter().enumerate().skip(prefix_match) {
+        if cn.is_empty() {
+            continue;
+        }
+        // Prefer exact normalized match first, then high-threshold fuzzy match (>= 92%).
+        let matched_pos = prev_n
+            .iter()
+            .enumerate()
+            .find(|&(pi, pn)| !used[pi] && pn == cn)
+            .or_else(|| {
+                prev_n
+                    .iter()
+                    .enumerate()
+                    .find(|&(pi, pn)| !used[pi] && cn.len() >= 12 && ocr_lines_similar(pn, cn, 92))
+            })
+            .map(|(pi, _)| pi);
+
+        if let Some(pi) = matched_pos {
+            used[pi] = true;
+        } else {
+            added.push(cur[idx].clone());
+        }
+    }
+    (added, prefix_match)
 }
 
 /// Computes an ultra-concise delta of newly appeared OCR lines relative to the previous snapshot,
@@ -1321,5 +1503,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, Rect::new(15, 150, 1440, 730));
+    }
+
+    #[test]
+    fn detects_scroll_up_with_static_header_and_moving_scrollbar() {
+        let mut prev = make_solid_frame(400, 320, (13, 17, 23));
+        // Static 32px top header bar (tabs / toolbar / divider).
+        draw_text_bar(&mut prev, 8, 6, 320, 18, 41);
+        // Body lines from y=40..300.
+        for row_idx in 0..10 {
+            draw_text_bar(&mut prev, 12, 42 + row_idx * 24, 240, 12, (row_idx as u8 + 3) * 19);
+        }
+        // Moving right-edge scrollbar thumb at x=384..396, y=80..150.
+        draw_text_bar(&mut prev, 384, 80, 12, 70, 180);
+
+        let dy = 48usize;
+        let mut cur = make_solid_frame(400, 320, (13, 17, 23));
+        let stride = 400 * 4;
+        // Same static 32px header at top.
+        for y in 0..34 {
+            cur.bgra[y * stride..(y + 1) * stride]
+                .copy_from_slice(&prev.bgra[y * stride..(y + 1) * stride]);
+        }
+        // Scrolled body shifted up by dy=48 inside [34..320].
+        for y in 34..(320 - dy) {
+            cur.bgra[y * stride..(y + 1) * stride]
+                .copy_from_slice(&prev.bgra[(y + dy) * stride..(y + dy + 1) * stride]);
+        }
+        // Clear old scrollbar column and draw scrollbar thumb in a DIFFERENT vertical position!
+        for y in 34..320 {
+            for x in 380..400 {
+                let i = (y * 400 + x) * 4;
+                cur.bgra[i] = 13;
+                cur.bgra[i + 1] = 17;
+                cur.bgra[i + 2] = 23;
+                cur.bgra[i + 3] = 255;
+            }
+        }
+        draw_text_bar(&mut cur, 384, 175, 12, 70, 210);
+        // Two brand-new body lines at the bottom.
+        draw_text_bar(&mut cur, 12, 274, 220, 12, 221);
+        draw_text_bar(&mut cur, 12, 298, 200, 12, 237);
+
+        let (_, sp) = compute_row_signatures(&prev);
+        let (_, sc) = compute_row_signatures(&cur);
+        let scroll = detect_vertical_scroll(&sp, &sc);
+        match scroll {
+            Some(VerticalScroll::Up {
+                dy: got_dy,
+                static_top,
+                first_mismatch_in_overlap,
+                ..
+            }) => {
+                assert_eq!(got_dy, 48);
+                assert!(static_top >= 24 && static_top <= 42, "static_top={static_top}");
+                assert_eq!(first_mismatch_in_overlap, None);
+            }
+            other => panic!("Expected scroll_up despite static header + moving scrollbar, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_diff_handles_ocr_jitter_and_preserves_repeated_lines() {
+        // Real-world scroll with OCR digit/glyph jitter on older lines AND a newly repeated bottom event.
+        let prev = vec![
+            "Header Bar | Session 1".to_string(),
+            "A target panics, and attempts to flee.".to_string(),
+            "A target leaves south.".to_string(),
+            "149H 127V 243C [Hero:V.Good] [target:Good]".to_string(),
+            "A small critter scurries in from the north.".to_string(),
+            "143H 129V 652X 243C Exits:NS>".to_string(),
+        ];
+        let cur = vec![
+            "Header Bar | Session 1".to_string(),
+            "A target leaves south.".to_string(),
+            "1491-1 127V 243C [Hero:V.G00d] [target:Good]".to_string(), // jittered!
+            "A smalt critter scurries in from the north.".to_string(),   // jittered!
+            "14314 129V 652X 243C Exits:NS>".to_string(),                // jittered!
+            "A target panics, and attempts to flee.".to_string(),        // NEW duplicate!
+            "A target leaves south.".to_string(),                        // NEW duplicate!
+        ];
+        let (fresh, overlap) = extract_ocr_diff_lines(&prev, &cur);
+        assert!(overlap >= 5, "expected static header + 4 jitter-tolerant scrolled lines, got overlap={overlap}");
+        assert_eq!(
+            fresh,
+            vec![
+                "A target panics, and attempts to flee.",
+                "A target leaves south."
+            ]
+        );
+
+        // Non-scroll multiset fallback must still surface newly repeated lines and distinguish directions.
+        let prev_ns = vec![
+            "Error: connection timeout".to_string(),
+            "Target leaves north.".to_string(),
+        ];
+        let cur_ns = vec![
+            "Error: connection timeout".to_string(),
+            "Error: connection timeout".to_string(),
+            "Target leaves south.".to_string(),
+        ];
+        let (fresh_ns, _) = extract_ocr_diff_lines(&prev_ns, &cur_ns);
+        assert_eq!(
+            fresh_ns,
+            vec!["Error: connection timeout", "Target leaves south."]
+        );
+    }
+
+    #[test]
+    fn sanitizes_control_and_bidi_spoofing_chars_from_ocr_text() {
+        let raw = "Hello\u{202E}dlroW\x07\x1B[31m\u{200B}\u{FEFF}\tOK\nLine2";
+        assert_eq!(sanitize_ocr_text(raw), "HellodlroW[31m\tOK\nLine2");
     }
 }
