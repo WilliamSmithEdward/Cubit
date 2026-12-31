@@ -1,0 +1,1960 @@
+use crate::capture::CaptureEngine;
+use crate::capture::encode::{RawFrame, encode_frame, fast_frame_hash};
+use crate::capture::overlay::{draw_grid_overlay, draw_som_overlay};
+use crate::dpi::{init_dpi_awareness, precise_sleep};
+use crate::input::InputController;
+use crate::introspect::events::EventMonitor;
+use crate::introspect::ocr::{find_ocr_text_rect, recognize_frame};
+use crate::introspect::resolve_observe_target;
+use crate::introspect::uia::{
+    ElementInspection, UiaClient, UiaPatternAction, UiaQueryOptions, ax_tree_signature,
+    format_ax_compact, format_ax_diff, format_eval_digest,
+};
+use crate::introspect::win32_fast::{
+    Win32FastIntrospector, match_selector_in_nodes, query_trackbar_info,
+};
+use crate::introspect::windows::{
+    find_window_by_title, focus_window_hwnd, get_cursor_state, get_foreground_window,
+    is_current_process_elevated, list_monitors, list_windows,
+};
+use crate::script::{ScriptRequest, ScriptResult, run_script};
+use crate::types::{
+    Action, ActionOutcome, ActionTarget, AxFormat, AxNode, AxTreeSnapshot, BurstCaptureOptions,
+    BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, GuardrailsConfig,
+    IntrospectMode, MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult,
+    OverlayMode, PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult,
+    TimingBreakdown, WaitCondition, WaitResult, WindowInfo, elapsed_us, now_unix_ms,
+};
+use anyhow::{Result, anyhow};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Core high-speed engine coordinating warm DXGI capture, MTA UIA, native WinRT OCR,
+/// live WinEvent hooks, SendInput control, event-driven settlement, and anti-stall diagnostics.
+pub struct CubitEngine {
+    pub capture: CaptureEngine,
+    pub win32_fast: Win32FastIntrospector,
+    pub uia: UiaClient,
+    pub events: EventMonitor,
+    pub input: InputController,
+    last_ax: Mutex<Option<AxTreeSnapshot>>,
+    last_ax_sig: AtomicU64,
+    no_op_streak: AtomicU32,
+    self_elevated: bool,
+}
+
+impl CubitEngine {
+    pub fn new() -> Self {
+        init_dpi_awareness();
+        Self {
+            capture: CaptureEngine::new(),
+            win32_fast: Win32FastIntrospector::new(),
+            uia: UiaClient::new(),
+            events: EventMonitor::start(),
+            input: InputController::new(),
+            last_ax: Mutex::new(None),
+            last_ax_sig: AtomicU64::new(0),
+            no_op_streak: AtomicU32::new(0),
+            self_elevated: is_current_process_elevated(),
+        }
+    }
+
+    pub fn run_script(&self, req: &ScriptRequest) -> Result<ScriptResult> {
+        run_script(self, req)
+    }
+
+    /// Resolves all candidate live root HWNDs for `ElementSelector` in Z-order (front-to-back).
+    /// Crucial for multi-window single-PID processes like `EXCEL.EXE` + `VBE` + floating `Object Browser`
+    /// where multiple top-level windows share one PID!
+    fn resolve_selector_candidate_hwnds(&self, sel: &ElementSelector) -> Vec<u64> {
+        if let Some(h) = sel.hwnd.filter(|&h| h != 0) {
+            let valid = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(
+                    windows::Win32::Foundation::HWND(h as *mut std::ffi::c_void),
+                )
+                .as_bool()
+            };
+            if valid {
+                return vec![h];
+            }
+        }
+        let has_win_filter = sel.pid.is_some()
+            || sel.process_name.is_some()
+            || sel.window_title_contains.is_some();
+        if has_win_filter {
+            let tq = sel
+                .window_title_contains
+                .as_ref()
+                .map(|s| s.to_ascii_lowercase());
+            let pq = sel
+                .process_name
+                .as_ref()
+                .map(|s| s.to_ascii_lowercase());
+
+            let mut out = Vec::with_capacity(4);
+            if pq.is_none() {
+                if let Some((fg_h, fg_p)) = crate::introspect::windows::fast_foreground_hwnd_pid() {
+                    let pid_ok = sel.pid.map(|p| fg_p == p).unwrap_or(true);
+                    if pid_ok {
+                        let title_ok = match &tq {
+                            Some(q) => crate::introspect::windows::get_window_title(
+                                windows::Win32::Foundation::HWND(fg_h as *mut std::ffi::c_void),
+                            )
+                            .to_ascii_lowercase()
+                            .contains(q),
+                            None => true,
+                        };
+                        if title_ok {
+                            out.push(fg_h);
+                        }
+                    }
+                }
+            }
+
+            for w in list_windows() {
+                if out.contains(&w.hwnd) {
+                    continue;
+                }
+                let pid_ok = sel.pid.map(|p| w.pid == p).unwrap_or(true);
+                let p_ok = pq
+                    .as_ref()
+                    .map(|q| w.process_name.to_ascii_lowercase().contains(q))
+                    .unwrap_or(true);
+                let t_ok = tq
+                    .as_ref()
+                    .map(|q| w.title.to_ascii_lowercase().contains(q))
+                    .unwrap_or(true);
+                if pid_ok && p_ok && t_ok {
+                    out.push(w.hwnd);
+                }
+            }
+            return out;
+        }
+        crate::introspect::windows::fast_foreground_hwnd_pid()
+            .map(|(h, _)| vec![h])
+            .unwrap_or_default()
+    }
+
+    fn resolve_selector_root_hwnd(&self, sel: &ElementSelector) -> u64 {
+        self.resolve_selector_candidate_hwnds(sel)
+            .into_iter()
+            .next()
+            .unwrap_or(0)
+    }
+
+    /// Resolves a semantic `ElementSelector` live using Tier-0 Win32 fast-path (<0.5ms)
+    /// plus embedded composited island splicing / cached COM UIA across all matching process windows,
+    /// honoring optional `wait_ready_ms`!
+    pub fn find_element_by_selector(&self, sel: &ElementSelector) -> Result<Option<AxNode>> {
+        let deadline = if sel.wait_ready_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(sel.wait_ready_ms.min(10_000)))
+        } else {
+            None
+        };
+        let has_win_filter = sel.pid.is_some()
+            || sel.process_name.is_some()
+            || sel.window_title_contains.is_some();
+        loop {
+            let candidates = self.resolve_selector_candidate_hwnds(sel);
+            for hwnd in &candidates {
+                let mut islands = Vec::new();
+                let mut next_ref = 1usize;
+                let mut fast_matched = false;
+                if *hwnd != 0 {
+                    if let Ok(Some((snap, isl, nr))) =
+                        self.win32_fast.try_snapshot_with_islands(*hwnd, 500, false, false)
+                    {
+                        fast_matched = true;
+                        islands = isl;
+                        next_ref = nr;
+                        if let Some(node) = match_selector_in_nodes(&snap.nodes, sel) {
+                            return Ok(Some(node));
+                        }
+                    }
+                }
+                if fast_matched && !islands.is_empty() {
+                    let mut cur_ref = next_ref;
+                    for isl_hwnd in islands {
+                        if let Ok(isl_snap) = self.uia.snapshot(
+                            UiaQueryOptions {
+                                root_hwnd: isl_hwnd,
+                                max_depth: 10,
+                                max_nodes: 250,
+                                budget_ms: 60,
+                                include_offscreen: false,
+                                start_ref_index: cur_ref,
+                            },
+                            350,
+                        ) {
+                            cur_ref += isl_snap.nodes.len();
+                            if let Some(node) = match_selector_in_nodes(&isl_snap.nodes, sel) {
+                                return Ok(Some(node));
+                            }
+                        }
+                    }
+                } else if !fast_matched && *hwnd != 0 {
+                    if let Ok(snap) = self.uia.snapshot(
+                        UiaQueryOptions {
+                            root_hwnd: *hwnd,
+                            max_depth: 10,
+                            max_nodes: 350,
+                            budget_ms: 80,
+                            include_offscreen: false,
+                            start_ref_index: 1,
+                        },
+                        450,
+                    ) {
+                        if let Some(node) = match_selector_in_nodes(&snap.nodes, sel) {
+                            return Ok(Some(node));
+                        }
+                    }
+                }
+            }
+            if candidates.is_empty() && !has_win_filter {
+                if let Ok(snap) = self.uia.snapshot(
+                    UiaQueryOptions {
+                        root_hwnd: 0,
+                        max_depth: 10,
+                        max_nodes: 350,
+                        budget_ms: 80,
+                        include_offscreen: false,
+                        start_ref_index: 1,
+                    },
+                    450,
+                ) {
+                    if let Some(node) = match_selector_in_nodes(&snap.nodes, sel) {
+                        return Ok(Some(node));
+                    }
+                }
+            }
+            match deadline {
+                Some(dl) if Instant::now() < dl => precise_sleep(Duration::from_millis(2)),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    pub fn list_monitors(&self) -> Vec<MonitorInfo> {
+        list_monitors()
+    }
+
+    pub fn list_windows(&self) -> Vec<WindowInfo> {
+        list_windows()
+    }
+
+    pub fn get_guardrails(&self) -> GuardrailsConfig {
+        self.input.get_guardrails()
+    }
+
+    pub fn set_guardrails(&self, cfg: GuardrailsConfig) {
+        self.input.set_guardrails(cfg);
+    }
+
+    pub fn recent_events(&self, limit: usize, clear: bool) -> Vec<DesktopEvent> {
+        let evs = self.events.peek_recent(limit);
+        if clear {
+            self.events.clear();
+        }
+        evs
+    }
+
+    pub fn probe_pixel(&self, x: i32, y: i32) -> Result<PixelProbeResult> {
+        self.capture.probe_pixel(x, y)
+    }
+
+    pub fn inspect_point(&self, pt: Point) -> Result<ElementInspection> {
+        self.uia.inspect_point(pt, 800)
+    }
+
+    pub fn inspect_ref(&self, ref_id: &str) -> Result<ElementInspection> {
+        self.uia.inspect_ref(ref_id, 800)
+    }
+
+    /// Runs native Windows OCR on the requested target (active window, monitor, desktop, or rect).
+    pub fn ocr_target(&self, target: &ObserveTarget, occluded: bool) -> Result<OcrResult> {
+        let resolved = resolve_observe_target(target, &self.uia)?;
+        let frame = if occluded && resolved.target_hwnd != 0 {
+            self.capture
+                .capture_window_occluded(resolved.target_hwnd, resolved.capture_rect)?
+        } else {
+            self.capture.capture_rect(resolved.capture_rect)?
+        };
+        recognize_frame(&frame)
+    }
+
+    /// Multi-frame burst / sequence capture with frame skipping, change-only filtering, and contact sheets.
+    pub fn capture_burst(&self, opts: &BurstCaptureOptions) -> Result<BurstCaptureResult> {
+        let resolved = resolve_observe_target(&opts.target, &self.uia)?;
+        let occluded_hwnd = if opts.capture_occluded_window && resolved.target_hwnd != 0 {
+            Some(resolved.target_hwnd)
+        } else {
+            None
+        };
+        self.capture
+            .capture_burst(opts, resolved.capture_rect, occluded_hwnd)
+    }
+
+    /// Deep, parallel multi-modal screen introspection:
+    /// runs GPU screen capture and cached MTA UIA concurrently, adds optional SoM/grid overlays,
+    /// fast BGRA->JPEG/PNG encoding, native OCR (or automatic fallback), and anti-stall diagnostics.
+    pub fn observe(&self, opts: &ObserveOptions) -> Result<ObserveResult> {
+        let total_start = Instant::now();
+        let mut timing = TimingBreakdown::default();
+        let mut diagnostics = Diagnostics {
+            no_op_streak: self.no_op_streak.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+
+        let resolved = resolve_observe_target(&opts.target, &self.uia)?;
+        let capture_rect = resolved.capture_rect;
+        let target_hwnd = resolved.target_hwnd;
+        let active_window = resolved.target_window.clone();
+
+        if let Some(win) = &active_window {
+            if win.is_hung {
+                diagnostics.target_window_hung = true;
+                diagnostics.warnings.push(format!(
+                    "Target window \"{}\" (0x{:X}) appears HUNG (IsHungAppWindow=true); skipping blocking UIA",
+                    win.title, win.hwnd
+                ));
+            }
+            if win.is_minimized {
+                diagnostics.warnings.push(format!(
+                    "Target window \"{}\" (0x{:X}) is MINIMIZED (IsIconic=true); restore via EnsureFocus before interacting",
+                    win.title, win.hwnd
+                ));
+            }
+            if win.is_elevated == Some(true) && !self.self_elevated {
+                diagnostics.target_window_elevated = true;
+                diagnostics.warnings.push(format!(
+                    "Target window \"{}\" (PID {}) is elevated (Admin/UIPI); SendInput from non-elevated Cubit will be ignored by Windows",
+                    win.title, win.pid
+                ));
+            }
+        }
+
+        let need_pixels = opts.include_image || opts.include_ocr || opts.auto_ocr_fallback;
+        let want_uia = opts.include_uia
+            && !diagnostics.target_window_hung
+            && !active_window.as_ref().map(|w| w.is_minimized).unwrap_or(false);
+
+        // Run Screen Capture and Cached UIA Traversal IN PARALLEL so total latency = max(capture, uia)!
+        let (cap_res, cap_us, uia_res, uia_us) = thread::scope(|s| {
+            let cap_handle = if need_pixels {
+                Some(s.spawn(|| {
+                    let t0 = Instant::now();
+                    let r = if opts.capture_occluded_window && target_hwnd != 0 {
+                        self.capture
+                            .capture_window_occluded(target_hwnd, capture_rect)
+                    } else {
+                        self.capture.capture_rect(capture_rect)
+                    };
+                    (r, elapsed_us(t0))
+                }))
+            } else {
+                None
+            };
+
+            let uia_handle = if want_uia {
+                let mode = opts.introspect_mode;
+                let max_nodes = opts.uia_max_nodes.clamp(10, 1500);
+                let include_offscreen = opts.include_offscreen;
+                let uia_opts = UiaQueryOptions {
+                    root_hwnd: target_hwnd,
+                    max_depth: opts.uia_max_depth.clamp(1, 20),
+                    max_nodes,
+                    budget_ms: opts.uia_budget_ms.clamp(10, 3000),
+                    include_offscreen,
+                    start_ref_index: 1,
+                };
+                // Hard watchdog gives a small grace margin above budget_ms so it NEVER hangs!
+                let hard_timeout = uia_opts.budget_ms.saturating_add(350);
+                Some(s.spawn(move || {
+                    let t0 = Instant::now();
+                    // Tier-0 native Win32 fast-path (~0.2-0.6ms) + automatic UIA splicing for embedded
+                    // composited islands (such as WebView2/Monaco hosted inside a native Win32 VBE window!).
+                    if matches!(mode, IntrospectMode::Auto | IntrospectMode::Win32Fast)
+                        && target_hwnd != 0
+                    {
+                        let force = matches!(mode, IntrospectMode::Win32Fast);
+                        match self.win32_fast.try_snapshot_with_islands(
+                            target_hwnd,
+                            max_nodes,
+                            include_offscreen,
+                            force,
+                        ) {
+                            Ok(Some((mut snap, islands, mut next_ref))) => {
+                                let mut backend_tag = "win32_fast";
+                                if !force && !islands.is_empty() && snap.nodes.len() < max_nodes as usize {
+                                    for isl_hwnd in islands {
+                                        let rem_nodes = (max_nodes as usize)
+                                            .saturating_sub(snap.nodes.len())
+                                            .max(10) as u32;
+                                        if let Ok(isl_snap) = self.uia.snapshot(
+                                            UiaQueryOptions {
+                                                root_hwnd: isl_hwnd,
+                                                max_depth: uia_opts.max_depth,
+                                                max_nodes: rem_nodes,
+                                                budget_ms: uia_opts.budget_ms,
+                                                include_offscreen,
+                                                start_ref_index: next_ref,
+                                            },
+                                            hard_timeout,
+                                        ) {
+                                            snap.total_visited += isl_snap.total_visited;
+                                            snap.truncated |= isl_snap.truncated;
+                                            for mut n in isl_snap.nodes {
+                                                if n.ref_id.is_some() {
+                                                    next_ref += 1;
+                                                }
+                                                n.depth = n.depth.saturating_add(1);
+                                                snap.nodes.push(n);
+                                                if snap.nodes.len() >= max_nodes as usize {
+                                                    snap.truncated = true;
+                                                    break;
+                                                }
+                                            }
+                                            backend_tag = "win32_fast+uia_island";
+                                        }
+                                        if snap.nodes.len() >= max_nodes as usize {
+                                            break;
+                                        }
+                                    }
+                                    snap.elapsed_us = elapsed_us(t0);
+                                }
+                                return (Ok((snap, backend_tag)), elapsed_us(t0));
+                            }
+                            Ok(None) if !force => {}
+                            Ok(None) => {
+                                return (
+                                    Err(anyhow!("win32_fast found no native child controls")),
+                                    elapsed_us(t0),
+                                );
+                            }
+                            Err(e) if force => return (Err(e), elapsed_us(t0)),
+                            Err(_) => {}
+                        }
+                    }
+                    // Tier-1 Single-RPC Subtree / budgeted MTA COM UIA
+                    let r = self
+                        .uia
+                        .snapshot(uia_opts, hard_timeout)
+                        .map(|s| (s, "uia"));
+                    (r, elapsed_us(t0))
+                }))
+            } else {
+                None
+            };
+
+            let (cap_res, cap_us) = match cap_handle {
+                Some(h) => match h.join() {
+                    Ok((r, us)) => (Some(r), us),
+                    Err(_) => (Some(Err(anyhow!("capture worker panicked"))), 0),
+                },
+                None => (None, 0),
+            };
+            let (uia_res, uia_us) = match uia_handle {
+                Some(h) => match h.join() {
+                    Ok((r, us)) => (Some(r), us),
+                    Err(_) => (Some(Err(anyhow!("uia worker panicked"))), 0),
+                },
+                None => (None, 0),
+            };
+
+            (cap_res, cap_us, uia_res, uia_us)
+        });
+
+        timing.capture_us = cap_us;
+        timing.uia_us = uia_us;
+
+        let mut raw_frame: Option<RawFrame> = match cap_res {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) => {
+                diagnostics.warnings.push(format!("Screen capture error: {e}"));
+                None
+            }
+            None => None,
+        };
+
+        let (ax_snapshot, introspect_backend): (Option<AxTreeSnapshot>, Option<String>) =
+            match uia_res {
+                Some(Ok((snap, backend))) => (Some(snap), Some(backend.to_string())),
+                Some(Err(e)) => {
+                    let msg = e.to_string();
+                    if msg.contains("timeout") || msg.contains("timed out") {
+                        diagnostics.uia_timed_out = true;
+                    }
+                    diagnostics.warnings.push(format!("UIA skipped/fallback: {msg}"));
+                    (None, None)
+                }
+                None => (None, None),
+            };
+
+        // Determine frame change & dirty rects.
+        let frame_seq = raw_frame
+            .as_ref()
+            .map(|f| f.seq)
+            .unwrap_or_else(|| self.capture.current_frame_seq());
+        let frame_changed = opts
+            .since_frame_seq
+            .map(|since| frame_seq != since)
+            .unwrap_or(true);
+        let dirty_rects = raw_frame
+            .as_ref()
+            .map(|f| f.dirty_rects.clone())
+            .unwrap_or_default();
+        let capture_backend = raw_frame
+            .as_ref()
+            .map(|f| f.backend.to_string())
+            .unwrap_or_else(|| self.capture.backend_name().to_string());
+
+        // Auto-OCR fallback: if UIA returned sparse (< 3 actionable refs) or timed out, run fast WinRT OCR!
+        let actionable_count = ax_snapshot
+            .as_ref()
+            .map(|s| s.nodes.iter().filter(|n| n.ref_id.is_some()).count())
+            .unwrap_or(0);
+        let trigger_auto_ocr = opts.auto_ocr_fallback
+            && !opts.include_ocr
+            && (diagnostics.uia_timed_out
+                || diagnostics.target_window_hung
+                || (opts.include_uia && actionable_count < 3));
+
+        let ocr = if (opts.include_ocr || trigger_auto_ocr) && raw_frame.is_some() {
+            let t0 = Instant::now();
+            let frame_ref = raw_frame.as_ref().unwrap();
+            match recognize_frame(frame_ref) {
+                Ok(res) => {
+                    timing.ocr_us = elapsed_us(t0);
+                    if trigger_auto_ocr {
+                        diagnostics.auto_ocr_triggered = true;
+                    }
+                    Some(res)
+                }
+                Err(e) => {
+                    timing.ocr_us = elapsed_us(t0);
+                    if opts.include_ocr {
+                        diagnostics.warnings.push(format!("OCR failed: {e}"));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Format AX tree (compact / diff / json) and persist last snapshot for future diffs.
+        let mut ax_compact = None;
+        let mut ax_tree_out = None;
+        let mut ax_generation = None;
+        if let Some(snap) = ax_snapshot.as_ref() {
+            ax_generation = Some(snap.generation);
+            let sig = ax_tree_signature(snap);
+            self.last_ax_sig.store(sig, Ordering::Relaxed);
+
+            let mut prev_guard = self.last_ax.lock();
+            match opts.ax_format {
+                AxFormat::Compact => {
+                    ax_compact = Some(format_ax_compact(snap));
+                }
+                AxFormat::Diff => {
+                    ax_compact = Some(match prev_guard.as_ref() {
+                        Some(prev) => format_ax_diff(prev, snap),
+                        None => format_ax_compact(snap),
+                    });
+                }
+                AxFormat::Digest => {
+                    ax_compact = Some(format_eval_digest(prev_guard.as_ref(), snap));
+                }
+                AxFormat::Json => {
+                    ax_tree_out = Some(snap.clone());
+                }
+            }
+            *prev_guard = Some(snap.clone());
+        }
+
+        // Optional dirty-region cropping, SoM / Grid overlays, and fast BGRA->JPEG/PNG encoding.
+        let should_encode = opts.include_image && (!opts.only_if_changed || frame_changed);
+        let encoded_image = if should_encode {
+            if let Some(mut frame) = raw_frame.take() {
+                if opts.crop_to_dirty && !frame.dirty_rects.is_empty() {
+                    let mut union = Rect::default();
+                    for dr in &frame.dirty_rects {
+                        union = union.union(*dr);
+                    }
+                    let padded = union.pad(24);
+                    if let Some(cropped) = frame.crop(padded) {
+                        frame = cropped;
+                    }
+                }
+
+                // Draw overlays directly on BGRA pixels before encoding (~0.1-0.4ms).
+                let t_ov = Instant::now();
+                match opts.overlay {
+                    OverlayMode::None => {}
+                    OverlayMode::Som => {
+                        if let Some(snap) = ax_snapshot.as_ref() {
+                            draw_som_overlay(
+                                &mut frame.bgra,
+                                frame.width,
+                                frame.height,
+                                frame.rect,
+                                &snap.nodes,
+                            );
+                        }
+                    }
+                    OverlayMode::Grid => {
+                        draw_grid_overlay(&mut frame.bgra, frame.width, frame.height, frame.rect);
+                    }
+                    OverlayMode::Both => {
+                        draw_grid_overlay(&mut frame.bgra, frame.width, frame.height, frame.rect);
+                        if let Some(snap) = ax_snapshot.as_ref() {
+                            draw_som_overlay(
+                                &mut frame.bgra,
+                                frame.width,
+                                frame.height,
+                                frame.rect,
+                                &snap.nodes,
+                            );
+                        }
+                    }
+                }
+                timing.overlay_us = elapsed_us(t_ov);
+
+                let t_enc = Instant::now();
+                match encode_frame(&frame, opts.image_format, opts.jpeg_quality, opts.max_width) {
+                    Ok(img) => {
+                        timing.encode_us = elapsed_us(t_enc);
+                        Some(img)
+                    }
+                    Err(e) => {
+                        timing.encode_us = elapsed_us(t_enc);
+                        diagnostics.warnings.push(format!("Image encode error: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let events = if opts.include_events {
+            self.events.drain_recent(40)
+        } else {
+            Vec::new()
+        };
+        let cursor = get_cursor_state();
+        if let Some(clip) = cursor.clip_rect {
+            diagnostics.warnings.push(format!(
+                "OS cursor is currently confined by ClipCursor to ({},{} {}x{})",
+                clip.x, clip.y, clip.width, clip.height
+            ));
+        }
+        if cursor.in_movesize {
+            diagnostics.warnings.push(
+                "Foreground thread is inside a modal window move/resize loop (GUI_INMOVESIZE)".into(),
+            );
+        }
+        let (monitors, windows) = if opts.include_windows {
+            (Some(list_monitors()), Some(list_windows()))
+        } else {
+            (None, None)
+        };
+
+        timing.total_us = elapsed_us(total_start);
+
+        Ok(ObserveResult {
+            timestamp_ms: now_unix_ms(),
+            frame_seq,
+            frame_changed,
+            capture_backend,
+            capture_rect,
+            dirty_rects,
+            cursor,
+            active_window,
+            monitors,
+            windows,
+            ax_generation,
+            introspect_backend,
+            ax_compact,
+            ax_tree: ax_tree_out,
+            ocr,
+            events,
+            image: encoded_image,
+            diagnostics,
+            timing,
+        })
+    }
+
+    /// Event-driven smart settlement:
+    /// 1) Waits for the first DXGI dirty-rect or WinEvent reaction up to `first_change_timeout_ms`.
+    /// 2) Once change is seen, waits until compositor stays quiet for `quiet_ms` (capped by `max_wait_ms`).
+    /// Zero full-frame CPU readbacks during settlement!
+    pub fn wait_until_settled(
+        &self,
+        region: Option<Rect>,
+        pre_event_seq: u64,
+        opts: &SettleOptions,
+    ) -> (bool, bool, Option<u64>, u64) {
+        if !opts.enabled {
+            return (true, false, None, 0);
+        }
+        let start = Instant::now();
+        let first_change_deadline =
+            start + Duration::from_millis(opts.first_change_timeout_ms.clamp(10, 5000));
+        let hard_deadline = start + Duration::from_millis(opts.max_wait_ms.clamp(20, 10_000));
+        let quiet_dur = Duration::from_millis(opts.quiet_ms.clamp(5, 1000));
+
+        let mut observed_change = false;
+        let mut first_change_us: Option<u64> = None;
+        let mut last_activity = start;
+        let mut last_ev_seq = pre_event_seq;
+
+        loop {
+            let now = Instant::now();
+            if now >= hard_deadline {
+                return (false, observed_change, first_change_us, elapsed_us(start));
+            }
+            if !observed_change && now >= first_change_deadline {
+                return (true, false, None, elapsed_us(start));
+            }
+            if observed_change && now.duration_since(last_activity) >= quiet_dur {
+                return (true, true, first_change_us, elapsed_us(start));
+            }
+
+            let rem_ms = if observed_change {
+                quiet_dur
+                    .saturating_sub(now.duration_since(last_activity))
+                    .min(hard_deadline.saturating_duration_since(now))
+                    .as_millis()
+                    .clamp(1, 12) as u32
+            } else {
+                first_change_deadline
+                    .saturating_duration_since(now)
+                    .min(hard_deadline.saturating_duration_since(now))
+                    .as_millis()
+                    .clamp(1, 12) as u32
+            };
+
+            let poll = self.capture.poll_change(region, rem_ms);
+            let cur_ev_seq = self.events.current_seq();
+            let event_fired = cur_ev_seq != last_ev_seq;
+            if event_fired {
+                last_ev_seq = cur_ev_seq;
+            }
+
+            if poll.changed || event_fired {
+                if !observed_change {
+                    observed_change = true;
+                    first_change_us = Some(elapsed_us(start));
+                }
+                last_activity = Instant::now();
+            }
+        }
+    }
+
+    /// Evaluates a local high-frequency wait predicate in Rust (zero LLM round-trips).
+    pub fn wait_for(&self, cond: &WaitCondition) -> Result<WaitResult> {
+        let start = Instant::now();
+        match cond {
+            WaitCondition::VisualChange { region, timeout_ms } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                while Instant::now() < deadline {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, 16) as u32;
+                    let poll = self.capture.poll_change(*region, rem);
+                    if poll.changed {
+                        let matched_rect = poll.dirty_rects.first().copied();
+                        return Ok(WaitResult {
+                            satisfied: true,
+                            elapsed_us: elapsed_us(start),
+                            details: format!(
+                                "Visual change detected via {} ({} dirty rects)",
+                                poll.backend,
+                                poll.dirty_rects.len()
+                            ),
+                            matched_rect,
+                            matched_ref: None,
+                        });
+                    }
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for visual change", timeout_ms),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::VisualSettle {
+                region,
+                quiet_ms,
+                timeout_ms,
+            } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                let quiet = Duration::from_millis((*quiet_ms).clamp(10, 5000));
+                let mut last_change = start;
+                while Instant::now() < deadline {
+                    if last_change.elapsed() >= quiet {
+                        return Ok(WaitResult {
+                            satisfied: true,
+                            elapsed_us: elapsed_us(start),
+                            details: format!("Visual frame settled for {}ms", quiet_ms),
+                            matched_rect: *region,
+                            matched_ref: None,
+                        });
+                    }
+                    let poll = self.capture.poll_change(*region, 10);
+                    if poll.changed {
+                        last_change = Instant::now();
+                    }
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for visual settle", timeout_ms),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::UiaElement {
+                name_contains,
+                automation_id,
+                control_type,
+                disappear,
+                timeout_ms,
+            } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                while Instant::now() < deadline {
+                    let fg_hwnd = get_foreground_window().map(|w| w.hwnd).unwrap_or(0);
+                    let found = self
+                        .uia
+                        .find_element(
+                            fg_hwnd,
+                            name_contains.clone(),
+                            automation_id.clone(),
+                            control_type.clone(),
+                            400,
+                        )
+                        .ok()
+                        .flatten();
+                    if *disappear && found.is_none() {
+                        return Ok(WaitResult {
+                            satisfied: true,
+                            elapsed_us: elapsed_us(start),
+                            details: "Matching UIA element disappeared".into(),
+                            matched_rect: None,
+                            matched_ref: None,
+                        });
+                    }
+                    if !*disappear {
+                        if let Some(node) = found {
+                            return Ok(WaitResult {
+                                satisfied: true,
+                                elapsed_us: elapsed_us(start),
+                                details: format!(
+                                    "Found {} \"{}\" ({:?})",
+                                    node.control_type, node.name, node.ref_id
+                                ),
+                                matched_rect: Some(node.rect),
+                                matched_ref: node.ref_id,
+                            });
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for UIA element", timeout_ms),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::Window {
+                title_contains,
+                process_name,
+                foreground,
+                timeout_ms,
+            } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                let tq = title_contains.as_ref().map(|s| s.to_ascii_lowercase());
+                let pq = process_name.as_ref().map(|s| s.to_ascii_lowercase());
+                while Instant::now() < deadline {
+                    let candidates = if *foreground {
+                        get_foreground_window().into_iter().collect()
+                    } else {
+                        list_windows()
+                    };
+                    if let Some(win) = candidates.into_iter().find(|w| {
+                        let t_ok = tq
+                            .as_ref()
+                            .map(|q| w.title.to_ascii_lowercase().contains(q))
+                            .unwrap_or(true);
+                        let p_ok = pq
+                            .as_ref()
+                            .map(|q| w.process_name.to_ascii_lowercase().contains(q))
+                            .unwrap_or(true);
+                        t_ok && p_ok
+                    }) {
+                        return Ok(WaitResult {
+                            satisfied: true,
+                            elapsed_us: elapsed_us(start),
+                            details: format!(
+                                "Matched window 0x{:X} \"{}\" ({})",
+                                win.hwnd, win.title, win.process_name
+                            ),
+                            matched_rect: Some(win.rect),
+                            matched_ref: None,
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for window", timeout_ms),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::OcrText {
+                text_contains,
+                region,
+                timeout_ms,
+            } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(20, 30_000));
+                let target = match region {
+                    Some(r) => ObserveTarget::Rect { rect: *r },
+                    None => ObserveTarget::Foreground,
+                };
+                while Instant::now() < deadline {
+                    if let Ok(ocr) = self.ocr_target(&target, false) {
+                        if let Some(rect) = find_ocr_text_rect(&ocr, text_contains) {
+                            return Ok(WaitResult {
+                                satisfied: true,
+                                elapsed_us: elapsed_us(start),
+                                details: format!("OCR matched \"{}\"", text_contains),
+                                matched_rect: Some(rect),
+                                matched_ref: None,
+                            });
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for OCR text \"{}\"", timeout_ms, text_contains),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::WindowResponsive { hwnd, timeout_ms } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                while Instant::now() < deadline {
+                    if crate::introspect::windows::is_window_responsive(*hwnd, 25) {
+                        return Ok(WaitResult {
+                            satisfied: true,
+                            elapsed_us: elapsed_us(start),
+                            details: format!("Window 0x{:X} responded to WM_NULL", hwnd),
+                            matched_rect: None,
+                            matched_ref: None,
+                        });
+                    }
+                    precise_sleep(Duration::from_millis(3));
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Window 0x{:X} stayed unresponsive for {}ms", hwnd, timeout_ms),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+            WaitCondition::PixelColor {
+                x,
+                y,
+                r,
+                g,
+                b,
+                tolerance,
+                timeout_ms,
+            } => {
+                let deadline = start + Duration::from_millis((*timeout_ms).clamp(10, 30_000));
+                let tol = *tolerance as i16;
+                while Instant::now() < deadline {
+                    if let Ok(p) = self.probe_pixel(*x, *y) {
+                        let dr = (p.r as i16 - *r as i16).abs();
+                        let dg = (p.g as i16 - *g as i16).abs();
+                        let db = (p.b as i16 - *b as i16).abs();
+                        if dr <= tol && dg <= tol && db <= tol {
+                            return Ok(WaitResult {
+                                satisfied: true,
+                                elapsed_us: elapsed_us(start),
+                                details: format!(
+                                    "Pixel ({},{}) matched {} (target #{:02X}{:02X}{:02X})",
+                                    x, y, p.hex, r, g, b
+                                ),
+                                matched_rect: Some(Rect::new(*x, *y, 1, 1)),
+                                matched_ref: None,
+                            });
+                        }
+                    }
+                    let _ = self
+                        .capture
+                        .poll_change(Some(Rect::new(*x, *y, 1, 1)), 8);
+                }
+                Ok(WaitResult {
+                    satisfied: false,
+                    elapsed_us: elapsed_us(start),
+                    details: format!("Timed out after {}ms waiting for pixel ({},{})", timeout_ms, x, y),
+                    matched_rect: None,
+                    matched_ref: None,
+                })
+            }
+        }
+    }
+
+    /// Checks whether point `pt` belonging to `expected_root_hwnd` is currently occluded by
+    /// another window. If `auto_unocclude` is enabled and `expected_root_hwnd` is authorized,
+    /// brings `expected_root_hwnd` cleanly to the front without clicking through any occluder!
+    fn maybe_unocclude_point(&self, expected_root_hwnd: u64, pt: Point) -> Result<Option<String>> {
+        if expected_root_hwnd == 0 {
+            return Ok(None);
+        }
+        let Some((top_hwnd, top_pid)) = crate::introspect::windows::fast_top_window_hwnd_pid_at_point(pt) else {
+            return Ok(None);
+        };
+        if top_hwnd == expected_root_hwnd {
+            return Ok(None);
+        }
+        // Never unocclude a parent window over its own active popup menu, dropdown, or owned modal dialog!
+        if let Some(top_auth) = crate::introspect::windows::auth_info_for_hwnd(top_hwnd) {
+            if top_auth.root_owner_hwnd == expected_root_hwnd
+                || (top_auth.is_transient_popup
+                    && crate::introspect::windows::auth_info_for_hwnd(expected_root_hwnd)
+                        .map(|e| e.pid == top_pid)
+                        .unwrap_or(false))
+            {
+                return Ok(None);
+            }
+        }
+        let cfg = self.input.get_guardrails();
+        if cfg.auto_unocclude {
+            // Only unocclude if expected_root_hwnd is authorized; NEVER steal focus from or click an unauthorized window!
+            if self.input.enforce_window_authorized(expected_root_hwnd, "auto_unocclude").is_ok() {
+                let _ = focus_window_hwnd(expected_root_hwnd);
+                precise_sleep(Duration::from_millis(4));
+                if let Some((now_top, _)) = crate::introspect::windows::fast_top_window_hwnd_pid_at_point(pt) {
+                    if now_top == expected_root_hwnd {
+                        return Ok(Some(format!(
+                            "Auto-unoccluded window 0x{:X} (was behind 0x{:X})",
+                            expected_root_hwnd, top_hwnd
+                        )));
+                    }
+                }
+            }
+        }
+        let top_title = crate::introspect::windows::get_window_title(
+            windows::Win32::Foundation::HWND(top_hwnd as *mut std::ffi::c_void),
+        );
+        Ok(Some(format!(
+            "Warning: target point ({},{}) is occluded by window 0x{:X} \"{}\"",
+            pt.x, pt.y, top_hwnd, top_title
+        )))
+    }
+
+    fn resolve_action_target(
+        &self,
+        target: &ActionTarget,
+    ) -> Result<(Point, Option<String>)> {
+        match target {
+            ActionTarget::Point { x, y } => Ok((Point::new(*x, *y), None)),
+            ActionTarget::WindowRelative { hwnd, rx, ry } => {
+                let pt = crate::introspect::windows::client_point_to_screen(*hwnd, *rx, *ry)?;
+                let root = crate::introspect::windows::window_root_identity(*hwnd)
+                    .map(|(r, _, _)| r)
+                    .unwrap_or(*hwnd);
+                let note = self.maybe_unocclude_point(root, pt)?;
+                Ok((pt, note))
+            }
+            ActionTarget::Selector { selector } => {
+                let node = self
+                    .find_element_by_selector(selector)?
+                    .ok_or_else(|| anyhow!("No live element matched selector {:?}", selector))?;
+                let mut warnings = Vec::new();
+                if !node.is_enabled {
+                    warnings.push(format!("Warning: selected {} \"{}\" is DISABLED", node.control_type, node.name));
+                }
+                let center = node.rect.center();
+                let root = if node.hwnd != 0 {
+                    crate::introspect::windows::window_root_identity(node.hwnd)
+                        .map(|(r, _, _)| r)
+                        .unwrap_or(node.hwnd)
+                } else {
+                    selector.hwnd.unwrap_or(0)
+                };
+                if let Some(unocc) = self.maybe_unocclude_point(root, center)? {
+                    warnings.push(unocc);
+                }
+                // Re-read live center if auto_unocclude shifted/restored the window!
+                let final_pt = if node.hwnd != 0 {
+                    self.win32_fast
+                        .resolve_ref(node.ref_id.as_deref().unwrap_or(""))
+                        .map(|r| r.center)
+                        .unwrap_or(center)
+                } else {
+                    center
+                };
+                Ok((
+                    final_pt,
+                    if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings.join("; "))
+                    },
+                ))
+            }
+            ActionTarget::Ref(ref_id) => {
+                // Tier-0 Win32 fast ref lookup (~2us!) first, then COM UIA ref lookup.
+                if let Some(fast) = self.win32_fast.resolve_ref(ref_id) {
+                    let mut warnings = Vec::new();
+                    if !fast.is_enabled {
+                        warnings.push(format!("Warning: target {} \"{}\" is DISABLED", fast.ref_id, fast.name));
+                    }
+                    if let Some((root_hwnd, _, _)) = crate::introspect::windows::window_root_identity(fast.hwnd) {
+                        if let Some(unocc) = self.maybe_unocclude_point(root_hwnd, fast.center)? {
+                            warnings.push(unocc);
+                        }
+                    }
+                    let note = if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings.join("; "))
+                    };
+                    return Ok((fast.center, note));
+                }
+
+                let resolved = self.uia.resolve_ref(ref_id, 500)?;
+                let mut warnings = Vec::new();
+                if !resolved.is_enabled {
+                    warnings.push(format!("Warning: target {} \"{}\" is DISABLED", resolved.ref_id, resolved.name));
+                }
+                if resolved.is_offscreen {
+                    // Best-effort scroll into view before clicking!
+                    let _ = self.uia.execute_pattern(
+                        UiaPatternAction::ScrollIntoView {
+                            ref_id: resolved.ref_id.clone(),
+                        },
+                        300,
+                    );
+                }
+                if resolved.hwnd != 0 {
+                    if let Some(unocc) = self.maybe_unocclude_point(resolved.hwnd, resolved.center)? {
+                        warnings.push(unocc);
+                    }
+                }
+                let note = if warnings.is_empty() {
+                    None
+                } else {
+                    Some(warnings.join("; "))
+                };
+                Ok((resolved.center, note))
+            }
+        }
+    }
+
+    fn resolve_ref_hwnd(&self, ref_id: &str) -> Result<u64> {
+        if let Some(fast) = self.win32_fast.resolve_ref(ref_id) {
+            return Ok(fast.hwnd);
+        }
+        let r = self.uia.resolve_ref(ref_id, 500)?;
+        if r.hwnd != 0 {
+            Ok(r.hwnd)
+        } else {
+            Ok(get_foreground_window().map(|w| w.hwnd).unwrap_or(0))
+        }
+    }
+
+    /// Executes a batch of actions sequentially without capturing a final screenshot.
+    pub fn execute_actions(&self, actions: &[Action]) -> Vec<ActionOutcome> {
+        let mut outcomes = Vec::with_capacity(actions.len());
+        for (index, act) in actions.iter().enumerate() {
+            let t0 = Instant::now();
+            let outcome = self.execute_single_action(index, act, t0);
+            let ok = outcome.ok;
+            outcomes.push(outcome);
+            if !ok {
+                // Stop executing remaining dependent actions in the pipeline if a step fails.
+                break;
+            }
+        }
+        outcomes
+    }
+
+    fn execute_single_action(&self, index: usize, act: &Action, t0: Instant) -> ActionOutcome {
+        let finish = |name: &str,
+                      res: Result<(Option<Point>, Option<String>)>|
+         -> ActionOutcome {
+            match res {
+                Ok((pt, note)) => ActionOutcome {
+                    index,
+                    action: name.to_string(),
+                    ok: true,
+                    elapsed_us: elapsed_us(t0),
+                    resolved_point: pt,
+                    note,
+                },
+                Err(e) => ActionOutcome {
+                    index,
+                    action: name.to_string(),
+                    ok: false,
+                    elapsed_us: elapsed_us(t0),
+                    resolved_point: None,
+                    note: Some(e.to_string()),
+                },
+            }
+        };
+
+        match act {
+            Action::Move {
+                target,
+                duration_ms,
+            } => finish("move", (|| {
+                let (pt, warn) = self.resolve_action_target(target)?;
+                let n = self.input.move_mouse(pt, *duration_ms)?;
+                Ok((Some(pt), merge_notes(warn, n)))
+            })()),
+            Action::Click {
+                target,
+                button,
+                clicks,
+                duration_ms,
+            } => finish("click", (|| {
+                let (pt, warn) = self.resolve_action_target(target)?;
+                let n = self.input.click(pt, *button, *clicks, *duration_ms)?;
+                Ok((Some(pt), merge_notes(warn, n)))
+            })()),
+            Action::MouseDown { target, button } => finish("mouse_down", (|| {
+                let (pt, warn) = match target {
+                    Some(t) => {
+                        let (p, w) = self.resolve_action_target(t)?;
+                        (Some(p), w)
+                    }
+                    None => (None, None),
+                };
+                let n = self.input.mouse_down(pt, *button)?;
+                Ok((pt, merge_notes(warn, n)))
+            })()),
+            Action::MouseUp { target, button } => finish("mouse_up", (|| {
+                let (pt, warn) = match target {
+                    Some(t) => {
+                        let (p, w) = self.resolve_action_target(t)?;
+                        (Some(p), w)
+                    }
+                    None => (None, None),
+                };
+                let n = self.input.mouse_up(pt, *button)?;
+                Ok((pt, merge_notes(warn, n)))
+            })()),
+            Action::Drag {
+                from,
+                to,
+                button,
+                duration_ms,
+                steps,
+            } => finish("drag", (|| {
+                let (p0, w0) = self.resolve_action_target(from)?;
+                let (p1, w1) = self.resolve_action_target(to)?;
+                let n = self.input.drag(p0, p1, *button, *duration_ms, *steps)?;
+                Ok((Some(p1), merge_notes(merge_notes(w0, w1), n)))
+            })()),
+            Action::StagedDrag {
+                from,
+                hover_waypoint,
+                to,
+                button,
+                hover_dwell_ms,
+                duration_ms,
+                steps,
+            } => finish("staged_drag", (|| {
+                let (p0, w0) = self.resolve_action_target(from)?;
+                let (p_mid, w_mid) = self.resolve_action_target(hover_waypoint)?;
+                let leg_ms = (*duration_ms / 2).max(14);
+                let _ = steps;
+
+                let run_staged: Result<(Point, Option<String>)> = (|| {
+                    let _ = self.input.mouse_down(Some(p0), *button)?;
+                    precise_sleep(Duration::from_millis(4));
+                    let _ = self.input.move_mouse(p_mid, leg_ms)?;
+                    if *hover_dwell_ms > 0 {
+                        precise_sleep(Duration::from_millis((*hover_dwell_ms).min(2000)));
+                    }
+                    // Resolve `to` LIVE while the button is held down (discovers dynamic 5-zone docking compasses!).
+                    let (p_end, w_end) = self.resolve_action_target(to)?;
+                    let _ = self.input.move_mouse(p_end, leg_ms)?;
+                    precise_sleep(Duration::from_millis(4));
+                    let n_up = self.input.mouse_up(Some(p_end), *button)?;
+                    precise_sleep(Duration::from_millis(6));
+                    Ok((p_end, merge_notes(w_end, n_up)))
+                })();
+
+                match run_staged {
+                    Ok((p_end, w_end)) => Ok((Some(p_end), merge_notes(merge_notes(w0, w_mid), w_end))),
+                    Err(e) => {
+                        self.input.release_all_held_inputs();
+                        Err(e)
+                    }
+                }
+            })()),
+            Action::Scroll {
+                target,
+                delta_x,
+                delta_y,
+            } => finish("scroll", (|| {
+                let (pt, warn) = match target {
+                    Some(t) => {
+                        let (p, w) = self.resolve_action_target(t)?;
+                        (Some(p), w)
+                    }
+                    None => (None, None),
+                };
+                let n = self.input.scroll(pt, *delta_x, *delta_y)?;
+                Ok((pt, merge_notes(warn, n)))
+            })()),
+            Action::ScrollUntilVisible {
+                selector,
+                scroll_target,
+                delta_y,
+                max_scrolls,
+                settle_ms,
+                click_when_visible,
+            } => finish("scroll_until_visible", (|| {
+                let mut probe_sel = selector.clone();
+                probe_sel.wait_ready_ms = 0;
+
+                // Fast check if target is already visible & comfortably inside viewport.
+                if let Some(node) = self.find_element_by_selector(&probe_sel)? {
+                    if node.rect.height >= 24 {
+                        let pt = node.rect.center();
+                        let cn = if *click_when_visible {
+                            self.input.click(pt, crate::types::MouseButton::Left, 1, 0)?
+                        } else {
+                            None
+                        };
+                        return Ok((
+                            Some(pt),
+                            merge_notes(Some(format!("Already visible at {:?}", node.rect)), cn),
+                        ));
+                    }
+                }
+
+                let (scroll_pt, scroll_warn) = match scroll_target {
+                    Some(st) => {
+                        let (p, w) = self.resolve_action_target(st)?;
+                        (p, w)
+                    }
+                    None => {
+                        let root_h = self.resolve_selector_root_hwnd(&probe_sel);
+                        if root_h == 0 {
+                            return Err(anyhow!(
+                                "scroll_until_visible could not resolve target window for selector"
+                            ));
+                        }
+                        let crect = crate::introspect::windows::get_window_client_rect_screen(
+                            windows::Win32::Foundation::HWND(root_h as *mut std::ffi::c_void),
+                        );
+                        if crect.is_empty() {
+                            return Err(anyhow!("Target window client rect is empty"));
+                        }
+                        (crect.center(), None)
+                    }
+                };
+
+                let base_step = if *delta_y == 0 { -3 } else { *delta_y };
+                let mut cur_delta = base_step;
+                let cap = (*max_scrolls).clamp(1, 120);
+                let flip_at = ((cap * 2) / 3).max(4);
+                let mut flipped = false;
+                let pause = Duration::from_millis((*settle_ms).clamp(2, 200));
+
+                for i in 1..=(cap + flip_at) {
+                    let _ = self.input.scroll(Some(scroll_pt), 0, cur_delta)?;
+                    precise_sleep(pause);
+
+                    if let Some(mut node) = self.find_element_by_selector(&probe_sel)? {
+                        // If partially clipped near viewport edge, nudge one more scroll step so center is squarely visible.
+                        if node.rect.height < 24 {
+                            let _ = self.input.scroll(Some(scroll_pt), 0, cur_delta)?;
+                            precise_sleep(pause);
+                            if let Some(n2) = self.find_element_by_selector(&probe_sel)? {
+                                node = n2;
+                            }
+                        }
+                        let pt = node.rect.center();
+                        let cn = if *click_when_visible {
+                            self.input.click(pt, crate::types::MouseButton::Left, 1, 0)?
+                        } else {
+                            None
+                        };
+                        return Ok((
+                            Some(pt),
+                            merge_notes(
+                                scroll_warn,
+                                merge_notes(
+                                    Some(format!(
+                                        "Revealed \"{}\" at {:?} after {} scroll steps",
+                                        node.name, node.rect, i
+                                    )),
+                                    cn,
+                                ),
+                            ),
+                        ));
+                    }
+
+                    if !flipped && i >= flip_at {
+                        flipped = true;
+                        cur_delta = -base_step;
+                    }
+                }
+
+                Err(anyhow!(
+                    "scroll_until_visible did not reveal matching element within {} scroll steps",
+                    cap + flip_at
+                ))
+            })()),
+            Action::SetSlider {
+                target,
+                target_value,
+                min_value,
+                max_value,
+                tolerance,
+            } => finish("set_slider", (|| {
+                let (slider_hwnd, slider_rect) = match target {
+                    ActionTarget::Ref(ref_id) => {
+                        if let Some(fast) = self.win32_fast.resolve_ref(ref_id) {
+                            (fast.hwnd, fast.rect)
+                        } else {
+                            let r = self.uia.resolve_ref(ref_id, 500)?;
+                            (r.hwnd, r.rect)
+                        }
+                    }
+                    ActionTarget::Selector { selector } => {
+                        let node = self
+                            .find_element_by_selector(selector)?
+                            .ok_or_else(|| anyhow!("No live Slider matched selector {:?}", selector))?;
+                        (node.hwnd, node.rect)
+                    }
+                    _ => {
+                        let (pt, _) = self.resolve_action_target(target)?;
+                        let h = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                                windows::Win32::Foundation::POINT { x: pt.x, y: pt.y },
+                            )
+                        };
+                        let rect = crate::introspect::windows::get_visible_window_rect(h);
+                        (h.0 as u64, rect)
+                    }
+                };
+                if slider_rect.is_empty() {
+                    return Err(anyhow!("Slider bounding rectangle is empty"));
+                }
+                if slider_hwnd != 0 {
+                    self.input.enforce_window_authorized(slider_hwnd, "set_slider")?;
+                }
+
+                let (init_pos, lo, hi) = query_trackbar_info(slider_hwnd)
+                    .map(|(p, mn, mx)| {
+                        (
+                            p,
+                            min_value.unwrap_or(mn),
+                            max_value.unwrap_or(mx),
+                        )
+                    })
+                    .unwrap_or((
+                        min_value.unwrap_or(0),
+                        min_value.unwrap_or(0),
+                        max_value.unwrap_or(100),
+                    ));
+                let span = (hi - lo).max(1);
+                let goal = (*target_value).clamp(lo, hi);
+                let tol = (*tolerance).max(0);
+
+                // Compute proportional horizontal track coordinates (accounting for Win32 thumb gutter).
+                let pad = 13.min(slider_rect.width / 6).max(4);
+                let track_w = (slider_rect.width - pad * 2).max(4) as f64;
+                let x_for_val = |v: i32| -> i32 {
+                    let frac = ((v - lo) as f64 / (span as f64)).clamp(0.0, 1.0);
+                    slider_rect.x + pad + (frac * track_w).round() as i32
+                };
+                let cy = slider_rect.y + slider_rect.height / 2;
+                let from_pt = Point::new(x_for_val(init_pos), cy);
+                let goal_pt = Point::new(x_for_val(goal), cy);
+
+                let _ = self.input.drag(
+                    from_pt,
+                    goal_pt,
+                    crate::types::MouseButton::Left,
+                    28,
+                    8,
+                )?;
+                precise_sleep(Duration::from_millis(3));
+
+                // Closed-loop hardware arrow-key fine-tuning if thumb quantized off by a few units!
+                let mut final_pos = goal;
+                if slider_hwnd != 0 {
+                    for _ in 0..24 {
+                        let Some((cur, _, _)) = query_trackbar_info(slider_hwnd) else {
+                            break;
+                        };
+                        final_pos = cur;
+                        let diff = goal - cur;
+                        if diff.abs() <= tol {
+                            break;
+                        }
+                        let key = if diff > 0 { "Right" } else { "Left" };
+                        let burst = (diff.unsigned_abs()).clamp(1, 12);
+                        let _ = self.input.press_key_chord(key, burst)?;
+                        precise_sleep(Duration::from_millis(2));
+                    }
+                    if let Some((cur, _, _)) = query_trackbar_info(slider_hwnd) {
+                        final_pos = cur;
+                    }
+                    if (final_pos - goal).abs() > tol {
+                        return Err(anyhow!(
+                            "Slider reached {} instead of target {} (+/-{})",
+                            final_pos,
+                            goal,
+                            tol
+                        ));
+                    }
+                }
+
+                Ok((
+                    Some(goal_pt),
+                    Some(format!(
+                        "Slider set to {} (target {}, range {}..={})",
+                        final_pos, goal, lo, hi
+                    )),
+                ))
+            })()),
+            Action::TypeText {
+                text,
+                target,
+                clear_first,
+                delay_ms,
+            } => finish("type_text", (|| {
+                let mut note = None;
+                let mut pt_out = None;
+                if let Some(t) = target {
+                    let (pt, warn) = self.resolve_action_target(t)?;
+                    pt_out = Some(pt);
+                    let cn = self.input.click(pt, crate::types::MouseButton::Left, 1, 0)?;
+                    note = merge_notes(warn, cn);
+                    precise_sleep(Duration::from_millis(4));
+                }
+                if *clear_first {
+                    let _ = self.input.press_key_chord("Ctrl+A", 1)?;
+                    let _ = self.input.press_key_chord("Backspace", 1)?;
+                }
+                let tn = self.input.type_text(text, *delay_ms)?;
+                Ok((pt_out, merge_notes(note, tn)))
+            })()),
+            Action::PressKey { keys, repeat } => finish("press_key", (|| {
+                let n = self.input.press_key_chord(keys, *repeat)?;
+                Ok((None, n))
+            })()),
+            Action::KeyDown { key } => finish("key_down", (|| {
+                let n = self.input.key_down(key)?;
+                Ok((None, n))
+            })()),
+            Action::KeyUp { key } => finish("key_up", (|| {
+                let n = self.input.key_up(key)?;
+                Ok((None, n))
+            })()),
+            Action::UiaInvoke { ref_id } => finish("uia_invoke", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_invoke")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_invoke {ref_id}"))));
+                }
+                if let Some(res) = self.win32_fast.try_native_action_invoke(ref_id) {
+                    return Ok((None, Some(res?)));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::Invoke {
+                        ref_id: ref_id.clone(),
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::UiaSetValue { ref_id, value } => finish("uia_set_value", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_set_value")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_set_value {ref_id}"))));
+                }
+                if let Some(res) = self.win32_fast.try_native_set_value(ref_id, value) {
+                    return Ok((None, Some(res?)));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::SetValue {
+                        ref_id: ref_id.clone(),
+                        value: value.clone(),
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::UiaToggle { ref_id } => finish("uia_toggle", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_toggle")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_toggle {ref_id}"))));
+                }
+                if let Some(res) = self.win32_fast.try_native_action_invoke(ref_id) {
+                    return Ok((None, Some(res?)));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::Toggle {
+                        ref_id: ref_id.clone(),
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::UiaSelect { ref_id } => finish("uia_select", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_select")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_select {ref_id}"))));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::Select {
+                        ref_id: ref_id.clone(),
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::UiaExpand { ref_id, expand } => finish("uia_expand", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_expand")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_expand {ref_id}"))));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::Expand {
+                        ref_id: ref_id.clone(),
+                        expand: *expand,
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::UiaFocus { ref_id } => finish("uia_focus", (|| {
+                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let cfg = self.input.enforce_window_authorized(hwnd, "uia_focus")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: uia_focus {ref_id}"))));
+                }
+                let msg = self.uia.execute_pattern(
+                    UiaPatternAction::Focus {
+                        ref_id: ref_id.clone(),
+                    },
+                    600,
+                )?;
+                Ok((None, Some(msg)))
+            })()),
+            Action::FocusWindow { hwnd, title } => finish("focus_window", (|| {
+                let target_hwnd = if let Some(h) = hwnd {
+                    *h
+                } else if let Some(q) = title {
+                    find_window_by_title(q)
+                        .ok_or_else(|| anyhow!("No window matching title '{q}'"))?
+                        .hwnd
+                } else {
+                    return Err(anyhow!("focus_window requires either hwnd or title"));
+                };
+                let cfg = self.input.enforce_window_authorized(target_hwnd, "focus_window")?;
+                if cfg.dry_run {
+                    return Ok((None, Some(format!("dry_run: focus_window 0x{:X}", target_hwnd))));
+                }
+                focus_window_hwnd(target_hwnd)?;
+                Ok((None, Some(format!("Focused window 0x{:X}", target_hwnd))))
+            })()),
+            Action::EnsureFocus {
+                hwnd,
+                title_contains,
+                pid,
+                auto_refocus,
+            } => finish("ensure_focus", (|| {
+                let is_fg_matched = || -> Option<u64> {
+                    if title_contains.is_none() {
+                        let (fg_h, fg_p) = crate::introspect::windows::fast_foreground_hwnd_pid()?;
+                        let h_ok = hwnd.map(|h| fg_h == h).unwrap_or(true);
+                        let p_ok = pid.map(|p| fg_p == p).unwrap_or(true);
+                        return if h_ok && p_ok { Some(fg_h) } else { None };
+                    }
+                    let fg = get_foreground_window()?;
+                    let h_ok = hwnd.map(|h| fg.hwnd == h).unwrap_or(true);
+                    let p_ok = pid.map(|p| fg.pid == p).unwrap_or(true);
+                    let t_ok = title_contains
+                        .as_ref()
+                        .map(|q| fg.title.to_ascii_lowercase().contains(&q.to_ascii_lowercase()))
+                        .unwrap_or(true);
+                    if h_ok && p_ok && t_ok { Some(fg.hwnd) } else { None }
+                };
+                if let Some(fg_h) = is_fg_matched() {
+                    return Ok((None, Some(format!("Focus verified on 0x{:X}", fg_h))));
+                }
+                if !*auto_refocus {
+                    return Err(anyhow!(
+                        "Focus validation failed: foreground window is {:?} (auto_refocus=false)",
+                        get_foreground_window().map(|w| (w.hwnd, w.title))
+                    ));
+                }
+                let target_hwnd = if let Some(h) = hwnd {
+                    *h
+                } else if let Some(q) = title_contains {
+                    find_window_by_title(q)
+                        .ok_or_else(|| anyhow!("Cannot refocus: no window matching title '{q}'"))?
+                        .hwnd
+                } else if let Some(p) = pid {
+                    list_windows()
+                        .into_iter()
+                        .find(|w| w.pid == *p)
+                        .ok_or_else(|| anyhow!("Cannot refocus: no window for PID {p}"))?
+                        .hwnd
+                } else {
+                    return Err(anyhow!("ensure_focus requires hwnd, title_contains, or pid"));
+                };
+                self.input.enforce_window_authorized(target_hwnd, "ensure_focus")?;
+                focus_window_hwnd(target_hwnd)?;
+                // SetForegroundWindow updates synchronously when allowed; check immediately (max 2ms
+                // instead of wasting 20ms when Windows Foreground Lock blocks it!).
+                for _ in 0..2 {
+                    if let Some(fg_h) = is_fg_matched() {
+                        return Ok((None, Some(format!("Refocused authorized window 0x{:X}", fg_h))));
+                    }
+                    precise_sleep(Duration::from_millis(1));
+                }
+
+                // Fallback for Windows Foreground Lock (background MCP/CLI process):
+                // click a safe activation point on the authorized window's title bar (y + 12, x + width/3)
+                // and wait until Windows confirms foreground activation.
+                if let Some(win) = crate::introspect::windows::get_window_by_hwnd(target_hwnd) {
+                    if !win.rect.is_empty() && !win.is_minimized {
+                        let activate_pt = Point::new(
+                            win.rect.x + (win.rect.width / 3).clamp(40, 220),
+                            win.rect.y + 12,
+                        );
+                        let _ = self.input.click(activate_pt, crate::types::MouseButton::Left, 1, 0);
+                        for _ in 0..25 {
+                            if let Some(fg_h) = is_fg_matched() {
+                                return Ok((
+                                    None,
+                                    Some(format!(
+                                        "Activated authorized window 0x{:X} via title-bar click",
+                                        fg_h
+                                    )),
+                                ));
+                            }
+                            precise_sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+                Err(anyhow!("Failed to restore foreground focus to 0x{:X}", target_hwnd))
+            })()),
+            Action::KeyScript {
+                steps,
+                verify_hwnd,
+                inter_step_ms,
+            } => finish("key_script", (|| {
+                let has_sleep = steps.iter().any(|s| s.starts_with("sleep:"));
+                // Fast path: compile the entire keyboard sequence into ONE atomic SendInput syscall!
+                if *inter_step_ms == 0 && !has_sleep {
+                    if let Some(expected) = verify_hwnd {
+                        let fg = crate::introspect::windows::fast_foreground_hwnd_pid()
+                            .map(|(h, _)| h)
+                            .unwrap_or(0);
+                        if fg != *expected {
+                            return Err(anyhow!(
+                                "KeyScript aborted before batch: foreground 0x{:X} != expected 0x{:X}",
+                                fg,
+                                expected
+                            ));
+                        }
+                    }
+                    let note = self.input.send_batched_key_script(steps)?;
+                    return Ok((None, note));
+                }
+
+                for raw in steps {
+                    if let Some(expected) = verify_hwnd {
+                        let fg = crate::introspect::windows::fast_foreground_hwnd_pid()
+                            .map(|(h, _)| h)
+                            .unwrap_or(0);
+                        if fg != *expected {
+                            return Err(anyhow!(
+                                "KeyScript aborted before '{}': foreground 0x{:X} != expected 0x{:X}",
+                                raw,
+                                fg,
+                                expected
+                            ));
+                        }
+                    }
+                    if let Some(text) = raw.strip_prefix("type:") {
+                        let _ = self.input.type_text(text, 0)?;
+                    } else if let Some(ms_str) = raw.strip_prefix("sleep:") {
+                        let ms: u64 = ms_str.trim().parse().unwrap_or(0);
+                        if ms > 0 {
+                            precise_sleep(Duration::from_millis(ms.min(2000)));
+                        }
+                    } else {
+                        let _ = self.input.press_key_chord(raw, 1)?;
+                    }
+                    if *inter_step_ms > 0 {
+                        precise_sleep(Duration::from_millis((*inter_step_ms).min(500)));
+                    }
+                }
+                Ok((None, Some(format!("Executed {} key_script steps", steps.len()))))
+            })()),
+            Action::ClickOcrText {
+                text,
+                region,
+                button,
+                clicks,
+            } => finish("click_ocr_text", (|| {
+                let target = match region {
+                    Some(r) => ObserveTarget::Rect { rect: *r },
+                    None => ObserveTarget::Foreground,
+                };
+                let ocr = self.ocr_target(&target, false)?;
+                let rect = find_ocr_text_rect(&ocr, text)
+                    .ok_or_else(|| anyhow!("OCR text \"{}\" not found in target region", text))?;
+                let center = rect.center();
+                let n = self.input.click(center, *button, *clicks, 0)?;
+                Ok((
+                    Some(center),
+                    merge_notes(Some(format!("Matched OCR \"{}\" at {:?}", text, rect)), n),
+                ))
+            })()),
+            Action::WaitFor { condition } => finish("wait_for", (|| {
+                let res = self.wait_for(condition)?;
+                if res.satisfied {
+                    Ok((res.matched_rect.map(|r| r.center()), Some(res.details)))
+                } else {
+                    Err(anyhow!("{}", res.details))
+                }
+            })()),
+            Action::Sleep { ms } => finish("sleep", {
+                thread::sleep(Duration::from_millis((*ms).min(10_000)));
+                Ok((None, None))
+            }),
+        }
+    }
+
+    /// Flagship compound primitive:
+    /// Act (1..N actions) -> Event-Driven Smart Settlement -> Parallel Deep Observe -> Stall Detection,
+    /// all in ONE atomic round-trip!
+    pub fn step(&self, req: &StepRequest) -> Result<StepResult> {
+        let total_start = Instant::now();
+
+        let pre_event_seq = self.events.current_seq();
+        let pre_hash = self.capture.last_frame_hash();
+        let pre_fg = get_foreground_window().map(|w| w.hwnd).unwrap_or(0);
+        let pre_ax_sig = self.last_ax_sig.load(Ordering::Relaxed);
+
+        // Drain any stale DXGI present before injecting actions so settlement tracks ONLY post-action changes.
+        let settle_region = resolve_observe_target(&req.observe.target, &self.uia)
+            .ok()
+            .map(|r| r.capture_rect);
+        let _ = self.capture.poll_change(settle_region, 0);
+
+        let t_act = Instant::now();
+        let actions = self.execute_actions(&req.actions);
+        let actions_us = elapsed_us(t_act);
+
+        let (settled, observed_change, first_change_us, settle_us) =
+            self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+
+        let mut observation = self.observe(&req.observe)?;
+        observation.timing.actions_us = actions_us;
+        observation.timing.first_change_us = first_change_us;
+        observation.timing.settle_us = settle_us;
+        observation.timing.total_us = elapsed_us(total_start);
+
+        // Anti-stall change verification: did pixels, dirty rects, foreground window, or AX tree change?
+        let post_hash = self.capture.last_frame_hash();
+        let post_fg = get_foreground_window().map(|w| w.hwnd).unwrap_or(0);
+        let post_ax_sig = self.last_ax_sig.load(Ordering::Relaxed);
+        let state_changed = observed_change
+            || (pre_hash != 0 && post_hash != pre_hash)
+            || post_fg != pre_fg
+            || (pre_ax_sig != 0 && post_ax_sig != pre_ax_sig)
+            || !observation.dirty_rects.is_empty();
+
+        if !req.actions.is_empty() {
+            if state_changed {
+                self.no_op_streak.store(0, Ordering::Relaxed);
+                observation.diagnostics.no_op_streak = 0;
+            } else {
+                let streak = self.no_op_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                observation.diagnostics.no_op_streak = streak;
+                if streak >= 2 {
+                    observation.diagnostics.warnings.push(format!(
+                        "STALL WARNING: {} consecutive steps produced zero visual, focus, or AX tree change. Check focus, occlusion, disabled controls, modal dialogs, or Admin/UIPI elevation.",
+                        streak
+                    ));
+                }
+            }
+        }
+
+        // Propagate any action warnings directly into observation diagnostics so the agent sees them immediately.
+        for a in &actions {
+            if !a.ok {
+                if let Some(note) = &a.note {
+                    observation
+                        .diagnostics
+                        .warnings
+                        .push(format!("Action #{} ({}) failed: {}", a.index, a.action, note));
+                }
+            } else if let Some(note) = &a.note {
+                if note.starts_with("Warning:") {
+                    observation.diagnostics.warnings.push(note.clone());
+                }
+            }
+        }
+
+        Ok(StepResult {
+            actions,
+            settled,
+            observed_change,
+            state_changed,
+            observation,
+        })
+    }
+
+    /// Helper to compute hash of a live frame directly (used by benchmarks/tests).
+    pub fn quick_capture_hash(&self, rect: Rect) -> Result<u64> {
+        let f = self.capture.capture_rect(rect)?;
+        Ok(fast_frame_hash(&f.bgra))
+    }
+}
+
+fn merge_notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(format!("{x}; {y}")),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}

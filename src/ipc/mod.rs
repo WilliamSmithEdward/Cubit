@@ -1,0 +1,169 @@
+pub mod pipe_client;
+pub mod pipe_server;
+
+use crate::bench::run_benchmark;
+use crate::engine::CubitEngine;
+use crate::script::ScriptRequest;
+use crate::types::{
+    Action, BurstCaptureOptions, GuardrailsConfig, ObserveOptions, ObserveTarget, Point,
+    StepRequest, WaitCondition,
+};
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\cubit";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub id: u64,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub server_us: u64,
+}
+
+/// Dispatches an RPC method against a live `CubitEngine` instance.
+pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "ping" => Ok(json!({
+            "status": "ok",
+            "backend": engine.capture.backend_name(),
+            "frame_seq": engine.capture.current_frame_seq(),
+        })),
+        "observe" => {
+            let opts: ObserveOptions = if params.is_null() {
+                ObserveOptions::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.observe(&opts)?)?)
+        }
+        "burst" | "capture_burst" => {
+            let opts: BurstCaptureOptions = if params.is_null() {
+                BurstCaptureOptions::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.capture_burst(&opts)?)?)
+        }
+        "step" => {
+            let req: StepRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.step(&req)?)?)
+        }
+        "run_script" => {
+            let req: ScriptRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.run_script(&req)?)?)
+        }
+        "act" => {
+            let actions: Vec<Action> = if params.is_array() {
+                serde_json::from_value(params)?
+            } else if let Some(arr) = params.get("actions") {
+                serde_json::from_value(arr.clone())?
+            } else {
+                vec![serde_json::from_value(params)?]
+            };
+            Ok(serde_json::to_value(engine.execute_actions(&actions))?)
+        }
+        "wait_for" => {
+            let cond: WaitCondition = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.wait_for(&cond)?)?)
+        }
+        "list_monitors" => Ok(serde_json::to_value(engine.list_monitors())?),
+        "list_windows" => Ok(json!({
+            "monitors": engine.list_monitors(),
+            "windows": engine.list_windows(),
+        })),
+        "inspect_element" => {
+            if let Some(ref_id) = params.get("ref_id").and_then(|v| v.as_str()) {
+                let info = engine.inspect_ref(ref_id)?;
+                Ok(json!({
+                    "node": info.node,
+                    "parent_chain": info.parent_chain,
+                    "children": info.children,
+                    "elapsed_us": info.elapsed_us,
+                }))
+            } else if let (Some(x), Some(y)) = (
+                params.get("x").and_then(|v| v.as_i64()),
+                params.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let info = engine.inspect_point(Point::new(x as i32, y as i32))?;
+                Ok(json!({
+                    "node": info.node,
+                    "parent_chain": info.parent_chain,
+                    "children": info.children,
+                    "elapsed_us": info.elapsed_us,
+                }))
+            } else {
+                Err(anyhow!("inspect_element requires either 'ref_id' or ('x', 'y')"))
+            }
+        }
+        "ocr" => {
+            let target: ObserveTarget = params
+                .get("target")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let occluded = params
+                .get("capture_occluded_window")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(serde_json::to_value(engine.ocr_target(&target, occluded)?)?)
+        }
+        "pixel_probe" => {
+            let x = params
+                .get("x")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("pixel_probe requires integer 'x'"))? as i32;
+            let y = params
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("pixel_probe requires integer 'y'"))? as i32;
+            Ok(serde_json::to_value(engine.probe_pixel(x, y)?)?)
+        }
+        "events" => {
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let clear = params
+                .get("clear")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(serde_json::to_value(engine.recent_events(limit, clear))?)
+        }
+        "get_guardrails" => Ok(serde_json::to_value(engine.get_guardrails())?),
+        "set_guardrails" => {
+            let cfg: GuardrailsConfig = serde_json::from_value(params)?;
+            engine.set_guardrails(cfg.clone());
+            Ok(serde_json::to_value(cfg)?)
+        }
+        "benchmark" => {
+            let iterations = params
+                .get("iterations")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15) as usize;
+            let closed_loop = params
+                .get("closed_loop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(serde_json::to_value(run_benchmark(
+                engine,
+                iterations.clamp(3, 100),
+                closed_loop,
+            )?)?)
+        }
+        _ => Err(anyhow!("Unknown RPC method '{}'", method)),
+    }
+}
