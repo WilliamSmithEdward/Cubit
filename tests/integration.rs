@@ -245,6 +245,7 @@ fn live_windows_end_to_end_introspection_and_uia_step() {
                 first_change_timeout_ms: 150,
                 quiet_ms: 30,
                 max_wait_ms: 300,
+                ..Default::default()
             },
             observe: ObserveOptions {
                 target: ObserveTarget::WindowHwnd { hwnd: win.hwnd },

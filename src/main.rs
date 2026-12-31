@@ -19,8 +19,8 @@ use cubit::test_target::run_standalone_test_target;
 use cubit::types::{
     Action, ActionTarget, AxFormat, BurstCaptureOptions, FlightRecorderDump, GuardrailsConfig,
     ImageFormat, IntrospectMode, MouseButton, ObserveOptions, ObserveTarget, OverlayMode, Rect,
-    SettleOptions, StepRequest, WorkspaceObserveOptions, WorkspaceObserveResult,
-    WorkspaceStepRequest, WorkspaceStepResult,
+    SettleOptions, StepRequest, WatchReflexRule, WatchRequest, WatchResult,
+    WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -86,6 +86,9 @@ enum Command {
         /// Window-relative sub-rect crop before OCR: x,y,w,h
         #[arg(long)]
         ocr_crop: Option<String>,
+        /// DPI/resize-invariant normalized crop before OCR: x_frac,y_frac,w_frac,h_frac (0.0..1.0)
+        #[arg(long)]
+        ocr_crop_norm: Option<String>,
         /// Skip UIA tree extraction
         #[arg(long)]
         no_uia: bool,
@@ -152,7 +155,7 @@ enum Command {
         /// Run visual-vs-geometry anomaly audit (blank surfaces + orphaned overlays)
         #[arg(long)]
         visual_audit: bool,
-        /// Override observation target for single-window step (e.g. hwnd:0x4A0874, title:WinTin26)
+        /// Override observation target for single-window step (e.g. hwnd:0x123456, title:Terminal)
         #[arg(long)]
         target: Option<String>,
         /// Capture target window even if occluded (PrintWindow + occluded smart settlement)
@@ -167,6 +170,15 @@ enum Command {
         /// Window-relative sub-rect crop before OCR: x,y,w,h
         #[arg(long)]
         ocr_crop: Option<String>,
+        /// DPI/resize-invariant normalized crop before OCR: x_frac,y_frac,w_frac,h_frac (0.0..1.0)
+        #[arg(long)]
+        ocr_crop_norm: Option<String>,
+        /// Early-exit prompt/ready sentinel substring checked against newly appeared OCR lines (repeatable)
+        #[arg(long = "stop-ocr")]
+        stop_ocr: Vec<String>,
+        /// Minimum ms to wait before checking --stop-ocr sentinels (skips local terminal echo)
+        #[arg(long)]
+        min_settle_ms: Option<u64>,
         /// Skip UIA tree extraction on observe
         #[arg(long)]
         no_uia: bool,
@@ -174,6 +186,51 @@ enum Command {
         #[arg(long)]
         no_image: bool,
         /// Print raw JSON instead of concise agent summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Condition-gated local watcher with optional initial actions and sub-15ms local reflex rules
+    Watch {
+        /// Target window (e.g. hwnd:0x123456, title:Terminal)
+        #[arg(long, default_value = "foreground")]
+        target: String,
+        /// Force occluded PrintWindow polling
+        #[arg(long)]
+        occluded: bool,
+        /// Window-relative sub-rect crop before OCR: x,y,w,h
+        #[arg(long)]
+        ocr_crop: Option<String>,
+        /// DPI/resize-invariant normalized crop before OCR: x_frac,y_frac,w_frac,h_frac (0.0..1.0)
+        #[arg(long)]
+        ocr_crop_norm: Option<String>,
+        /// Optional initial UiaSetValue action `<ref>=<text>` (repeatable)
+        #[arg(long = "set")]
+        set_values: Vec<String>,
+        /// Optional initial UiaInvoke action `<ref>` (repeatable)
+        #[arg(long = "invoke")]
+        invoke_refs: Vec<String>,
+        /// Case-insensitive substring on newly appeared OCR lines that wakes the caller (repeatable)
+        #[arg(long = "wake")]
+        wake_patterns: Vec<String>,
+        /// Case-insensitive substring on newly appeared OCR lines that fires the local reflex (repeatable)
+        #[arg(long = "reflex-match")]
+        reflex_matches: Vec<String>,
+        /// Local reflex UiaSetValue action `<ref>=<text>` fired immediately on --reflex-match (repeatable)
+        #[arg(long = "reflex-set")]
+        reflex_sets: Vec<String>,
+        /// Local reflex UiaInvoke action `<ref>` fired immediately on --reflex-match (repeatable)
+        #[arg(long = "reflex-invoke")]
+        reflex_invokes: Vec<String>,
+        /// Max wall-clock wait in ms (default 12000)
+        #[arg(long, default_value_t = 12000)]
+        max_wait_ms: u64,
+        /// Minimum ms after initial actions before evaluating wake/reflex rules (default 0)
+        #[arg(long, default_value_t = 0)]
+        min_wait_ms: u64,
+        /// Trailing coalesce ms after a wake match to catch companion lines (default 45)
+        #[arg(long, default_value_t = 45)]
+        post_match_ms: u64,
+        /// Print raw JSON instead of concise summary
         #[arg(long)]
         json: bool,
     },
@@ -422,6 +479,17 @@ fn parse_rect_csv(s: &str) -> Result<Rect> {
     Ok(Rect::new(parts[0], parts[1], parts[2], parts[3]))
 }
 
+fn parse_norm_rect_csv(s: &str) -> Result<[f32; 4]> {
+    let parts: Vec<f32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<std::result::Result<_, _>>()?;
+    if parts.len() != 4 {
+        return Err(anyhow!("Expected normalized rect xf,yf,wf,hf, got '{s}'"));
+    }
+    Ok([parts[0], parts[1], parts[2], parts[3]])
+}
+
 fn parse_action_target(s: &str) -> Result<ActionTarget> {
     if s.starts_with("@e") {
         Ok(ActionTarget::Ref(s.to_string()))
@@ -504,11 +572,13 @@ fn main() -> Result<()> {
             ocr,
             ocr_diff,
             ocr_crop,
+            ocr_crop_norm,
             no_uia,
             no_image,
             json: as_json,
         } => {
             let parsed_crop = ocr_crop.as_deref().map(parse_rect_csv).transpose()?;
+            let parsed_crop_norm = ocr_crop_norm.as_deref().map(parse_norm_rect_csv).transpose()?;
             let opts = ObserveOptions {
                 target: parse_target_str(target)?,
                 include_image: !*no_image,
@@ -528,6 +598,7 @@ fn main() -> Result<()> {
                 ax_format: AxFormat::Compact,
                 include_ocr: *ocr || *ocr_diff,
                 ocr_crop: parsed_crop,
+                ocr_crop_norm: parsed_crop_norm,
                 ocr_diff: *ocr_diff,
                 capture_occluded_window: *occluded,
                 ..Default::default()
@@ -673,6 +744,9 @@ fn main() -> Result<()> {
             ocr,
             ocr_diff,
             ocr_crop,
+            ocr_crop_norm,
+            stop_ocr,
+            min_settle_ms,
             no_uia,
             no_image,
             json: as_json,
@@ -807,6 +881,15 @@ fn main() -> Result<()> {
                 if let Some(c) = ocr_crop {
                     req.observe.ocr_crop = Some(parse_rect_csv(c)?);
                 }
+                if let Some(cn) = ocr_crop_norm {
+                    req.observe.ocr_crop_norm = Some(parse_norm_rect_csv(cn)?);
+                }
+                if !stop_ocr.is_empty() {
+                    req.settle.stop_on_ocr_contains = stop_ocr.clone();
+                }
+                if let Some(ms) = min_settle_ms {
+                    req.settle.min_settle_ms = *ms;
+                }
                 if *no_uia {
                     req.observe.include_uia = false;
                 }
@@ -877,6 +960,129 @@ fn main() -> Result<()> {
                         for l in &o.lines {
                             println!("  {}", l.text);
                         }
+                    }
+                }
+            }
+        }
+        Command::Watch {
+            target,
+            occluded,
+            ocr_crop,
+            ocr_crop_norm,
+            set_values,
+            invoke_refs,
+            wake_patterns,
+            reflex_matches,
+            reflex_sets,
+            reflex_invokes,
+            max_wait_ms,
+            min_wait_ms,
+            post_match_ms,
+            json: as_json,
+        } => {
+            let mut initial_actions = Vec::new();
+            for sv in set_values {
+                let (r, val) = sv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--set expects <ref>=<text>, got '{sv}'"))?;
+                initial_actions.push(Action::UiaSetValue {
+                    ref_id: r.trim().to_string(),
+                    value: val.to_string(),
+                });
+            }
+            for ir in invoke_refs {
+                initial_actions.push(Action::UiaInvoke {
+                    ref_id: ir.trim().to_string(),
+                });
+            }
+
+            let mut reflex_rules = Vec::new();
+            if !reflex_matches.is_empty() {
+                let mut r_actions = Vec::new();
+                for sv in reflex_sets {
+                    let (r, val) = sv
+                        .split_once('=')
+                        .ok_or_else(|| anyhow!("--reflex-set expects <ref>=<text>, got '{sv}'"))?;
+                    r_actions.push(Action::UiaSetValue {
+                        ref_id: r.trim().to_string(),
+                        value: val.to_string(),
+                    });
+                }
+                for ir in reflex_invokes {
+                    r_actions.push(Action::UiaInvoke {
+                        ref_id: ir.trim().to_string(),
+                    });
+                }
+                reflex_rules.push(WatchReflexRule {
+                    name: "cli_reflex".into(),
+                    match_contains: reflex_matches.clone(),
+                    actions: r_actions,
+                    stop_after: true,
+                });
+            }
+
+            let req = WatchRequest {
+                target: parse_target_str(target)?,
+                capture_occluded_window: *occluded,
+                ocr_crop: ocr_crop.as_deref().map(parse_rect_csv).transpose()?,
+                ocr_crop_norm: ocr_crop_norm
+                    .as_deref()
+                    .map(parse_norm_rect_csv)
+                    .transpose()?,
+                initial_actions,
+                wake_on_contains: wake_patterns.clone(),
+                reflex_rules,
+                max_wait_ms: *max_wait_ms,
+                poll_interval_ms: 25,
+                min_wait_ms: *min_wait_ms,
+                post_match_ms: *post_match_ms,
+            };
+
+            let val = call_daemon_or_local(&cli, "watch", serde_json::to_value(&req)?)?;
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let res: WatchResult = serde_json::from_value(val)?;
+                let fp = res.last_ocr_fast_path.as_deref().unwrap_or("");
+                println!(
+                    "WATCH matched={} pat={:?} reflex={:?} total={:.2}ms (act={:.2}ms cap={:.2}ms ocr={:.2}ms runs={} polls={} [{}])",
+                    res.matched,
+                    res.matched_pattern,
+                    res.reflex_triggered,
+                    res.elapsed_us as f64 / 1000.0,
+                    res.actions_us as f64 / 1000.0,
+                    res.total_cap_us as f64 / 1000.0,
+                    res.total_ocr_us as f64 / 1000.0,
+                    res.ocr_runs,
+                    res.frames_polled,
+                    fp,
+                );
+                for a in &res.initial_actions {
+                    println!(
+                        "  [init {}] {} ok={} ({:.2}ms) {}",
+                        a.index,
+                        a.action,
+                        a.ok,
+                        a.elapsed_us as f64 / 1000.0,
+                        a.note.as_deref().unwrap_or("")
+                    );
+                }
+                for a in &res.reflex_actions {
+                    println!(
+                        "  [REFLEX {}] {} ok={} ({:.2}ms) {}",
+                        a.index,
+                        a.action,
+                        a.ok,
+                        a.elapsed_us as f64 / 1000.0,
+                        a.note.as_deref().unwrap_or("")
+                    );
+                }
+                if res.accumulated_diff_lines.is_empty() {
+                    println!("WATCH DIFF (no new lines)");
+                } else {
+                    println!("WATCH DIFF (+{} lines):", res.accumulated_diff_lines.len());
+                    for ln in &res.accumulated_diff_lines {
+                        println!("+ {ln}");
                     }
                 }
             }

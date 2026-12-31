@@ -326,6 +326,7 @@ pub fn run_benchmark(
                         first_change_timeout_ms: 150,
                         quiet_ms: 25,
                         max_wait_ms: 250,
+                        ..Default::default()
                     },
                     observe: ObserveOptions {
                         target: ObserveTarget::WindowHwnd {

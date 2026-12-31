@@ -830,7 +830,14 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
         BitmapAlphaMode::Premultiplied,
     )?;
 
-    // Single zero-intermediate-allocation memcpy into SoftwareBitmap buffer.
+    // Single-pass copy into SoftwareBitmap buffer.
+    // On dark-mode surfaces (consensus bg luma < 65, e.g. terminals/MUDs/dark IDEs),
+    // apply an in-place color-distance contrast stretch and invert onto light paper (~0.15ms)
+    // so WinRT OCR reads dim/colored monospace digits cleanly without extra allocations.
+    let (bg_b, bg_g, bg_r) = detect_consensus_bg(frame);
+    let bg_luma = (bg_r + (bg_g << 1) + bg_b) >> 2;
+    let invert_dark_mode = bg_luma < 65;
+
     {
         let buf = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
         let reference = buf.CreateReference()?;
@@ -840,16 +847,41 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
         let mut dst_cap: u32 = 0;
         unsafe {
             byte_access.GetBuffer(&mut dst_ptr, &mut dst_cap)?;
-            let src_stride = (frame.width as usize) * 4;
+            let w = frame.width as usize;
+            let src_stride = w * 4;
             let dst_stride = plane.Stride as usize;
             let h = frame.height as usize;
-            if dst_stride == src_stride && (dst_cap as usize) >= frame.bgra.len() {
-                ptr::copy_nonoverlapping(frame.bgra.as_ptr(), dst_ptr, frame.bgra.len());
+            if !invert_dark_mode {
+                if dst_stride == src_stride && (dst_cap as usize) >= frame.bgra.len() {
+                    ptr::copy_nonoverlapping(frame.bgra.as_ptr(), dst_ptr, frame.bgra.len());
+                } else {
+                    for row in 0..h {
+                        let s = frame.bgra.as_ptr().add(row * src_stride);
+                        let d = dst_ptr.add(plane.StartIndex as usize + row * dst_stride);
+                        ptr::copy_nonoverlapping(s, d, src_stride);
+                    }
+                }
             } else {
                 for row in 0..h {
-                    let s = frame.bgra.as_ptr().add(row * src_stride);
-                    let d = dst_ptr.add(plane.StartIndex as usize + row * dst_stride);
-                    ptr::copy_nonoverlapping(s, d, src_stride);
+                    let s_row = &frame.bgra[row * src_stride..(row + 1) * src_stride];
+                    let d_row = dst_ptr.add(plane.StartIndex as usize + row * dst_stride);
+                    for x in 0..w {
+                        let off = x * 4;
+                        let db = (s_row[off] as i16 - bg_b).abs();
+                        let dg = (s_row[off + 1] as i16 - bg_g).abs();
+                        let dr = (s_row[off + 2] as i16 - bg_r).abs();
+                        let delta = db.max(dg).max(dr);
+                        let ink = if delta <= 8 {
+                            0u8
+                        } else {
+                            (((delta as i32) * 135) / 100).min(255) as u8
+                        };
+                        let v = 255u8 - ink;
+                        *d_row.add(off) = v;
+                        *d_row.add(off + 1) = v;
+                        *d_row.add(off + 2) = v;
+                        *d_row.add(off + 3) = 255;
+                    }
                 }
             }
         }
@@ -970,24 +1002,17 @@ fn stitch_ocr_rows(mut raw: Vec<OcrLine>) -> Vec<OcrLine> {
     stitched
 }
 
-/// Computes an ultra-concise delta of newly appeared OCR lines relative to the previous snapshot,
-/// detecting scrolling terminal / log overlap first so agents only read fresh lines.
-pub fn format_ocr_diff(prev: &[String], cur: &[String]) -> String {
+/// Extracts ONLY the newly appeared/changed OCR lines relative to `prev`, detecting scrolling
+/// terminal/log suffix-prefix overlap first so prompt-sentinels and watch triggers never fire
+/// on older scrolled lines.
+pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, usize) {
     if cur.is_empty() {
-        return "(no OCR text)\n".into();
+        return (Vec::new(), 0);
     }
     if prev.is_empty() {
-        let mut out = format!("OCR (+{} lines):\n", cur.len());
-        for line in cur {
-            out.push_str("  ");
-            out.push_str(line);
-            out.push('\n');
-        }
-        return out;
+        return (cur.to_vec(), 0);
     }
 
-    // 1. Exact scrolling-buffer overlap: find the longest suffix of `prev` matching a prefix of `cur`
-    // (allowing up to 1 minor OCR glyph jitter via normalized alphanumeric comparison).
     let norm = |s: &str| -> String {
         s.chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -1012,32 +1037,54 @@ pub fn format_ocr_diff(prev: &[String], cur: &[String]) -> String {
     }
 
     if best_overlap > 0 {
-        let new_slice = &cur[best_overlap..];
-        if new_slice.is_empty() {
-            return "OCR DIFF (no new lines)\n".into();
-        }
-        let mut out = format!("OCR DIFF (+{} new lines, {} unchanged scrolled):\n", new_slice.len(), best_overlap);
-        for line in new_slice {
-            out.push_str("+ ");
+        return (cur[best_overlap..].to_vec(), best_overlap);
+    }
+
+    // Also handle 1-line overlap when only a single line remains visible after a huge jump.
+    if !prev_n.is_empty() && !cur_n.is_empty() && !cur_n[0].is_empty() && prev_n.last() == Some(&cur_n[0]) {
+        return (cur[1..].to_vec(), 1);
+    }
+
+    let prev_set: HashSet<&str> = prev_n.iter().map(|s| s.as_str()).collect();
+    let added: Vec<String> = cur
+        .iter()
+        .zip(cur_n.iter())
+        .filter(|(_, cn)| !cn.is_empty() && !prev_set.contains(cn.as_str()))
+        .map(|(orig, _)| orig.clone())
+        .collect();
+    (added, 0)
+}
+
+/// Computes an ultra-concise delta of newly appeared OCR lines relative to the previous snapshot,
+/// detecting scrolling terminal / log overlap first so agents only read fresh lines.
+pub fn format_ocr_diff(prev: &[String], cur: &[String]) -> String {
+    if cur.is_empty() {
+        return "(no OCR text)\n".into();
+    }
+    if prev.is_empty() {
+        let mut out = format!("OCR (+{} lines):\n", cur.len());
+        for line in cur {
+            out.push_str("  ");
             out.push_str(line);
             out.push('\n');
         }
         return out;
     }
 
-    // 2. Fallback: lines in `cur` whose normalized form was not in `prev`.
-    let prev_set: HashSet<&str> = prev_n.iter().map(|s| s.as_str()).collect();
-    let added: Vec<&String> = cur
-        .iter()
-        .zip(cur_n.iter())
-        .filter(|(_, cn)| !cn.is_empty() && !prev_set.contains(cn.as_str()))
-        .map(|(orig, _)| orig)
-        .collect();
-    if added.is_empty() {
+    let (new_lines, overlap) = extract_ocr_diff_lines(prev, cur);
+    if new_lines.is_empty() {
         return "OCR DIFF (no new lines)\n".into();
     }
-    let mut out = format!("OCR DIFF (+{} changed/new lines):\n", added.len());
-    for line in added {
+    let mut out = if overlap > 0 {
+        format!(
+            "OCR DIFF (+{} new lines, {} unchanged scrolled):\n",
+            new_lines.len(),
+            overlap
+        )
+    } else {
+        format!("OCR DIFF (+{} changed/new lines):\n", new_lines.len())
+    };
+    for line in &new_lines {
         out.push_str("+ ");
         out.push_str(line);
         out.push('\n');
@@ -1245,5 +1292,34 @@ mod tests {
             .expect("should have ink");
         assert!(trimmed.width < 200);
         assert!(trimmed.height < 80);
+    }
+
+    #[test]
+    fn extract_diff_isolates_only_fresh_scrolled_lines() {
+        let prev = vec![
+            "line 1".to_string(),
+            "line 2".to_string(),
+            "Status: Ready>".to_string(),
+            "line 4".to_string(),
+        ];
+        let cur = vec![
+            "line 2".to_string(),
+            "Status: Ready>".to_string(),
+            "line 4".to_string(),
+            "Build finished in 1.2s".to_string(),
+            "Status: Ready>".to_string(),
+        ];
+        let (fresh, overlap) = extract_ocr_diff_lines(&prev, &cur);
+        assert_eq!(overlap, 3);
+        assert_eq!(fresh, vec!["Build finished in 1.2s", "Status: Ready>"]);
+
+        let win = Rect::new(0, 0, 1500, 1000);
+        let resolved = crate::types::resolve_effective_ocr_crop(
+            None,
+            Some([0.01, 0.15, 0.96, 0.73]),
+            win,
+        )
+        .unwrap();
+        assert_eq!(resolved, Rect::new(15, 150, 1440, 730));
     }
 }

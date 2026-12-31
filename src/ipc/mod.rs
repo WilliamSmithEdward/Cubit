@@ -7,7 +7,7 @@ use crate::mystery_lab::{launch_mystery_session, query_mystery_status, stop_myst
 use crate::script::ScriptRequest;
 use crate::types::{
     Action, BurstCaptureOptions, FlightRecorderOptions, GuardrailsConfig, ObserveOptions,
-    ObserveTarget, Point, StepRequest, WaitCondition, WorkspaceObserveOptions,
+    ObserveTarget, Point, StepRequest, WaitCondition, WatchRequest, WorkspaceObserveOptions,
     WorkspaceStepRequest,
 };
 use anyhow::{Result, anyhow};
@@ -92,6 +92,10 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
         "wait_for" => {
             let cond: WaitCondition = serde_json::from_value(params)?;
             Ok(serde_json::to_value(engine.wait_for(&cond)?)?)
+        }
+        "watch" => {
+            let req: WatchRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.watch(&req)?)?)
         }
         "list_monitors" => Ok(serde_json::to_value(engine.list_monitors())?),
         "list_windows" => Ok(json!({

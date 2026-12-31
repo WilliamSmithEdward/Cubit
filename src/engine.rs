@@ -8,7 +8,7 @@ use crate::input::InputController;
 use crate::introspect::events::EventMonitor;
 use crate::introspect::forensics::ProcessForensicsTracker;
 use crate::introspect::ocr::{
-    OcrFrameCache, find_ocr_text_rect, format_ocr_diff, recognize_frame,
+    OcrFrameCache, extract_ocr_diff_lines, find_ocr_text_rect, format_ocr_diff, recognize_frame,
     recognize_frame_incremental,
 };
 use crate::introspect::resolve_observe_target;
@@ -30,9 +30,9 @@ use crate::types::{
     FlightRecorderOptions, FlightRecorderStatus, GuardrailsConfig, ImageFormat, IntrospectMode,
     MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult, OverlayMode,
     PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult, TimingBreakdown,
-    VisualAnomaly, WaitCondition, WaitResult, WindowInfo, WorkspaceObserveOptions,
-    WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult, WorkspaceWindowEntry,
-    elapsed_us, now_unix_ms,
+    VisualAnomaly, WaitCondition, WaitResult, WatchRequest, WatchResult, WindowInfo,
+    WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult,
+    WorkspaceWindowEntry, elapsed_us, now_unix_ms, resolve_effective_ocr_crop,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
@@ -344,7 +344,7 @@ impl CubitEngine {
     /// fast BGRA->JPEG/PNG encoding, native OCR (with reading-order stitching, ROI crop, and
     /// incremental diff), auto-occluded PrintWindow fallback, and anti-stall diagnostics.
     pub fn observe(&self, opts: &ObserveOptions) -> Result<ObserveResult> {
-        self.observe_inner(opts, None, false)
+        self.observe_inner(opts, None, false, None)
     }
 
     fn is_window_occluded_center(target_hwnd: u64, rect: Rect) -> bool {
@@ -363,6 +363,7 @@ impl CubitEngine {
         opts: &ObserveOptions,
         prefetched_frame: Option<(RawFrame, u64)>,
         prefetched_is_ocr_crop: bool,
+        prefetched_ocr: Option<(OcrResult, u64)>,
     ) -> Result<ObserveResult> {
         let total_start = Instant::now();
         let mut timing = TimingBreakdown::default();
@@ -429,21 +430,23 @@ impl CubitEngine {
             && (opts.capture_occluded_window
                 || (explicit_window_target && Self::is_window_occluded_center(target_hwnd, capture_rect)));
 
-        let dxgi_direct_ocr_roi = if !use_occluded_capture && !opts.include_image && prefetched_frame.is_none() {
-            opts.ocr_crop.and_then(|rel| {
-                if rel.is_empty() {
-                    return None;
-                }
-                capture_rect.intersect(Rect::new(
-                    capture_rect.x + rel.x.max(0),
-                    capture_rect.y + rel.y.max(0),
-                    rel.width,
-                    rel.height,
-                ))
-            })
-        } else {
-            None
-        };
+        let eff_ocr_crop = opts.effective_ocr_crop(capture_rect);
+        let dxgi_direct_ocr_roi =
+            if !use_occluded_capture && !opts.include_image && prefetched_frame.is_none() {
+                eff_ocr_crop.and_then(|rel| {
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    capture_rect.intersect(Rect::new(
+                        capture_rect.x + rel.x.max(0),
+                        capture_rect.y + rel.y.max(0),
+                        rel.width,
+                        rel.height,
+                    ))
+                })
+            } else {
+                None
+            };
 
         let mut prefetched_opt = prefetched_frame;
         let (cap_res, cap_us, uia_res, uia_us) = thread::scope(|s| {
@@ -666,13 +669,16 @@ impl CubitEngine {
                 || (opts.include_uia && actionable_count < 3));
 
         let already_cropped_for_ocr = prefetched_is_ocr_crop || dxgi_direct_ocr_roi.is_some();
-        let ocr = if (opts.include_ocr || trigger_auto_ocr) && raw_frame.is_some() {
+        let ocr = if let Some((pre_ocr, pre_ocr_us)) = prefetched_ocr {
+            timing.ocr_us = pre_ocr_us;
+            Some(pre_ocr)
+        } else if (opts.include_ocr || trigger_auto_ocr) && raw_frame.is_some() {
             let t0 = Instant::now();
             let frame_ref = raw_frame.as_ref().unwrap();
             let cropped_holder = if already_cropped_for_ocr {
                 None
             } else {
-                opts.ocr_crop.and_then(|rel| {
+                eff_ocr_crop.and_then(|rel| {
                     let abs_crop = Rect::new(
                         frame_ref.rect.x + rel.x.max(0),
                         frame_ref.rect.y + rel.y.max(0),
@@ -2192,10 +2198,543 @@ impl CubitEngine {
         }
     }
 
+    /// Prompt-sentinel early settlement:
+    /// Monitors ROI pixel changes (DXGI dirty rects or zero-alloc occluded PrintWindow hashing),
+    /// runs incremental strip OCR on dirty updates once `min_settle_ms` has elapsed, and exits
+    /// IMMEDIATELY with 0ms trailing silence wait as soon as any `stop_on_ocr_contains` needle
+    /// appears in the newly added OCR lines. Falls back cleanly to `quiet_ms` quiescence if an
+    /// unexpected reply or pager never emits the sentinel.
+    fn wait_until_settled_sentinel(
+        &self,
+        target_hwnd: u64,
+        window_rect: Rect,
+        eff_crop: Option<Rect>,
+        settle_region: Option<Rect>,
+        use_occluded: bool,
+        extract_only_roi: bool,
+        pre_hash: u64,
+        opts: &SettleOptions,
+    ) -> (
+        bool,
+        bool,
+        Option<u64>,
+        u64,
+        Option<(RawFrame, u64)>,
+        Option<(OcrResult, u64)>,
+    ) {
+        let start = Instant::now();
+        let first_change_deadline =
+            start + Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 5000));
+        let hard_deadline = start + Duration::from_millis(opts.max_wait_ms.clamp(40, 10_000));
+        let quiet_dur = Duration::from_millis(opts.quiet_ms.clamp(15, 1000));
+        let min_settle = Duration::from_millis(opts.min_settle_ms.min(2000));
+        let needles: Vec<String> = opts
+            .stop_on_ocr_contains
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let baseline_lines: Vec<String> = self
+            .last_ocr_lines
+            .lock()
+            .get(&target_hwnd)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut observed_change = false;
+        let mut first_change_us: Option<u64> = None;
+        let mut last_activity = start;
+        let mut last_hash = pre_hash;
+        let mut pending_ocr_eval = false;
+        let mut latest_frame: Option<(RawFrame, u64)> = None;
+        let mut latest_ocr: Option<(OcrResult, u64)> = None;
+
+        let capture_and_ocr = |occluded: bool, last_cap_us: u64| -> Option<((RawFrame, u64), (OcrResult, u64))> {
+            let (frame, cap_us) = if occluded {
+                let sub = if extract_only_roi { eff_crop } else { None };
+                let f = self.capture.extract_cached_occluded_frame(window_rect, sub)?;
+                (f, last_cap_us)
+            } else {
+                let cap_rect = if extract_only_roi {
+                    settle_region.unwrap_or(window_rect)
+                } else {
+                    window_rect
+                };
+                let t0 = Instant::now();
+                let f = self.capture.capture_rect(cap_rect).ok()?;
+                (f, elapsed_us(t0))
+            };
+            let ocr_holder = if !extract_only_roi {
+                eff_crop.and_then(|rel| {
+                    let abs = Rect::new(
+                        frame.rect.x + rel.x.max(0),
+                        frame.rect.y + rel.y.max(0),
+                        rel.width,
+                        rel.height,
+                    );
+                    frame.crop(abs)
+                })
+            } else {
+                None
+            };
+            let ocr_target = ocr_holder.as_ref().unwrap_or(&frame);
+            let t_ocr = Instant::now();
+            let prev_cache = self.last_ocr_cache.lock().get(&target_hwnd).cloned();
+            let (ocr_res, new_cache) =
+                recognize_frame_incremental(ocr_target, prev_cache.as_ref()).ok()?;
+            let ocr_us = elapsed_us(t_ocr);
+            self.last_ocr_cache.lock().insert(target_hwnd, new_cache);
+            Some(((frame, cap_us), (ocr_res, ocr_us)))
+        };
+
+        let mut last_cap_us = 0u64;
+        loop {
+            let now = Instant::now();
+            if now >= hard_deadline {
+                return (
+                    false,
+                    observed_change,
+                    first_change_us,
+                    elapsed_us(start),
+                    latest_frame,
+                    latest_ocr,
+                );
+            }
+            if !observed_change && now >= first_change_deadline {
+                return (
+                    true,
+                    false,
+                    None,
+                    elapsed_us(start),
+                    latest_frame,
+                    latest_ocr,
+                );
+            }
+
+            let mut changed_now = false;
+            if use_occluded {
+                let t0 = Instant::now();
+                if let Ok(h) = self
+                    .capture
+                    .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                {
+                    last_cap_us = elapsed_us(t0);
+                    if last_hash != 0 && h != last_hash {
+                        changed_now = true;
+                    }
+                    last_hash = h;
+                }
+            } else {
+                let poll = self.capture.poll_change(settle_region, 10);
+                if poll.changed {
+                    changed_now = true;
+                }
+            }
+
+            if changed_now {
+                if !observed_change {
+                    observed_change = true;
+                    first_change_us = Some(elapsed_us(start));
+                }
+                last_activity = Instant::now();
+                pending_ocr_eval = true;
+            }
+
+            // Evaluate sentinel as soon as new pixels arrive and `min_settle_ms` has passed.
+            if pending_ocr_eval && start.elapsed() >= min_settle {
+                pending_ocr_eval = false;
+                if let Some((f_pair, o_pair)) = capture_and_ocr(use_occluded, last_cap_us) {
+                    let cur_lines: Vec<String> =
+                        o_pair.0.lines.iter().map(|l| l.text.clone()).collect();
+                    let (new_lines, _) = extract_ocr_diff_lines(&baseline_lines, &cur_lines);
+                    let hit = new_lines.iter().any(|ln| {
+                        let low = ln.to_ascii_lowercase();
+                        needles.iter().any(|n| low.contains(n))
+                    });
+                    latest_frame = Some(f_pair);
+                    latest_ocr = Some(o_pair);
+                    if hit {
+                        return (
+                            true,
+                            true,
+                            first_change_us,
+                            elapsed_us(start),
+                            latest_frame,
+                            latest_ocr,
+                        );
+                    }
+                }
+            }
+
+            if observed_change
+                && start.elapsed() >= min_settle
+                && Instant::now().duration_since(last_activity) >= quiet_dur
+            {
+                return (
+                    true,
+                    true,
+                    first_change_us,
+                    elapsed_us(start),
+                    latest_frame,
+                    latest_ocr,
+                );
+            }
+
+            if use_occluded {
+                let cap_ms = (last_cap_us / 1000).clamp(14, 28);
+                precise_sleep(Duration::from_millis(cap_ms));
+            }
+        }
+    }
+
+    /// Condition-gated local Rust watcher with optional initial actions and sub-15ms local reflex rules:
+    /// monitors ROI changes at <0.1ms DXGI idle cost, runs differential strip OCR only on dirty frames,
+    /// fires emergency reflex rules without an LLM round-trip, and wakes the agent once a target pattern
+    /// appears in newly rendered lines.
+    pub fn watch(&self, req: &WatchRequest) -> Result<WatchResult> {
+        let total_start = Instant::now();
+        let resolved = resolve_observe_target(&req.target, &self.uia)?;
+        let target_hwnd = resolved.target_hwnd;
+        let window_rect = resolved.capture_rect;
+        let eff_crop = resolve_effective_ocr_crop(req.ocr_crop, req.ocr_crop_norm, window_rect);
+        let roi_screen = match eff_crop {
+            Some(rel) => window_rect.intersect(Rect::new(
+                window_rect.x + rel.x.max(0),
+                window_rect.y + rel.y.max(0),
+                rel.width,
+                rel.height,
+            )),
+            None => Some(window_rect),
+        };
+        let explicit_win = matches!(
+            req.target,
+            ObserveTarget::WindowHwnd { .. }
+                | ObserveTarget::WindowTitle { .. }
+                | ObserveTarget::ProcessName { .. }
+        );
+        let use_occluded = target_hwnd != 0
+            && (req.capture_occluded_window
+                || (explicit_win && Self::is_window_occluded_center(target_hwnd, window_rect)))
+            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
+
+        let mut total_cap_us = 0u64;
+        let mut total_ocr_us = 0u64;
+        let mut ocr_runs = 0u32;
+        let mut frames_polled = 0u32;
+        let mut last_ocr_fast_path: Option<String> = None;
+
+        // Ensure baseline lines exist for this HWND so old lines never trigger wake/reflex rules.
+        let mut cur_known_lines: Vec<String> = self
+            .last_ocr_lines
+            .lock()
+            .get(&target_hwnd)
+            .cloned()
+            .unwrap_or_default();
+        if cur_known_lines.is_empty() {
+            let t_cap = Instant::now();
+            let base_frame_opt = if use_occluded {
+                self.capture
+                    .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                    .ok()
+                    .and_then(|_| {
+                        self.capture
+                            .extract_cached_occluded_frame(window_rect, eff_crop)
+                    })
+            } else {
+                self.capture
+                    .capture_rect(roi_screen.unwrap_or(window_rect))
+                    .ok()
+            };
+            total_cap_us += elapsed_us(t_cap);
+            if let Some(bf) = base_frame_opt {
+                let t_ocr = Instant::now();
+                let prev_cache = self.last_ocr_cache.lock().get(&target_hwnd).cloned();
+                if let Ok((res, new_cache)) =
+                    recognize_frame_incremental(&bf, prev_cache.as_ref())
+                {
+                    total_ocr_us += elapsed_us(t_ocr);
+                    ocr_runs += 1;
+                    last_ocr_fast_path = res.fast_path.clone();
+                    cur_known_lines = res.lines.iter().map(|l| l.text.clone()).collect();
+                    self.last_ocr_cache.lock().insert(target_hwnd, new_cache);
+                    self.last_ocr_lines
+                        .lock()
+                        .insert(target_hwnd, cur_known_lines.clone());
+                }
+            }
+        }
+
+        let mut last_hash = if use_occluded {
+            self.capture
+                .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                .unwrap_or(0)
+        } else {
+            let _ = self.capture.poll_change(roi_screen, 0);
+            0
+        };
+
+        let t_act = Instant::now();
+        let initial_actions = if req.initial_actions.is_empty() {
+            Vec::new()
+        } else {
+            self.execute_actions(&req.initial_actions)
+        };
+        let actions_us = elapsed_us(t_act);
+
+        let watch_start = Instant::now();
+        let deadline =
+            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+        let poll_ms = req.poll_interval_ms.clamp(8, 250) as u32;
+        let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
+        let post_match = Duration::from_millis(req.post_match_ms.min(500));
+
+        let wake_needles: Vec<(String, String)> = req
+            .wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let reflex_compiled: Vec<(usize, Vec<String>)> = req
+            .reflex_rules
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                (
+                    idx,
+                    r.match_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let mut accumulated_diff_lines: Vec<String> = Vec::new();
+        let mut pending_eval = false;
+        let mut last_dxgi_roi_hash: u64 = 0;
+        let mut cur_occluded = use_occluded;
+
+        let mut run_ocr_diff = |occluded: bool, dxgi_hash: &mut u64| -> Vec<String> {
+            let t_cap = Instant::now();
+            let frame_opt = if occluded {
+                self.capture
+                    .extract_cached_occluded_frame(window_rect, eff_crop)
+            } else {
+                self.capture
+                    .capture_rect(roi_screen.unwrap_or(window_rect))
+                    .ok()
+            };
+            total_cap_us += elapsed_us(t_cap);
+            let Some(frame) = frame_opt else {
+                return Vec::new();
+            };
+            if !occluded {
+                let h = fast_frame_hash(&frame.bgra);
+                if *dxgi_hash != 0 && h == *dxgi_hash {
+                    return Vec::new();
+                }
+                *dxgi_hash = h;
+            }
+            let t_ocr = Instant::now();
+            let prev_cache = self.last_ocr_cache.lock().get(&target_hwnd).cloned();
+            let Ok((res, new_cache)) = recognize_frame_incremental(&frame, prev_cache.as_ref())
+            else {
+                return Vec::new();
+            };
+            total_ocr_us += elapsed_us(t_ocr);
+            ocr_runs += 1;
+            last_ocr_fast_path = res.fast_path.clone();
+            let cur_lines: Vec<String> = res.lines.iter().map(|l| l.text.clone()).collect();
+            self.last_ocr_cache.lock().insert(target_hwnd, new_cache);
+            let (fresh, _) = extract_ocr_diff_lines(&cur_known_lines, &cur_lines);
+            if !fresh.is_empty() {
+                cur_known_lines = cur_lines;
+                self.last_ocr_lines
+                    .lock()
+                    .insert(target_hwnd, cur_known_lines.clone());
+                accumulated_diff_lines.extend(fresh.iter().cloned());
+            }
+            fresh
+        };
+
+        while Instant::now() < deadline {
+            frames_polled += 1;
+
+            // Dynamically re-check Z-order occlusion (~2us via WindowFromPoint) so if the user
+            // brings another window over our target mid-watch, we seamlessly switch to PrintWindow
+            // instead of accidentally reading foreign foreground pixels via DXGI!
+            if explicit_win && target_hwnd != 0 && !req.capture_occluded_window {
+                let now_occ = Self::is_window_occluded_center(target_hwnd, window_rect);
+                if now_occ != cur_occluded {
+                    cur_occluded = now_occ;
+                    if cur_occluded {
+                        last_hash = self
+                            .capture
+                            .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                            .unwrap_or(0);
+                    } else {
+                        let _ = self.capture.poll_change(roi_screen, 0);
+                        last_dxgi_roi_hash = 0;
+                    }
+                }
+            }
+
+            let mut changed = false;
+            if cur_occluded {
+                if let Ok(h) = self
+                    .capture
+                    .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                {
+                    if last_hash != 0 && h != last_hash {
+                        changed = true;
+                    }
+                    last_hash = h;
+                }
+            } else {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, poll_ms as u128) as u32;
+                if self.capture.poll_change(roi_screen, rem).changed {
+                    changed = true;
+                }
+            }
+
+            if changed {
+                pending_eval = true;
+            }
+
+            if pending_eval && watch_start.elapsed() >= min_wait {
+                pending_eval = false;
+                // Brief 18ms burst coalesce so multi-line combat/server frames paint together.
+                precise_sleep(Duration::from_millis(18));
+                if explicit_win && target_hwnd != 0 && !req.capture_occluded_window {
+                    let now_occ = Self::is_window_occluded_center(target_hwnd, window_rect);
+                    if now_occ && !cur_occluded {
+                        cur_occluded = true;
+                    }
+                }
+                if cur_occluded {
+                    if let Ok(h) = self
+                        .capture
+                        .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                    {
+                        last_hash = h;
+                    }
+                } else {
+                    let _ = self.capture.poll_change(roi_screen, 0);
+                }
+
+                let fresh = run_ocr_diff(cur_occluded, &mut last_dxgi_roi_hash);
+                if !fresh.is_empty() {
+                    let fresh_low: Vec<String> =
+                        fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+                    // Priority 1: Emergency/automatic local reflex rules (<15ms reaction!).
+                    for (rule_idx, needles) in &reflex_compiled {
+                        if needles
+                            .iter()
+                            .any(|n| fresh_low.iter().any(|ln| ln.contains(n)))
+                        {
+                            let rule = &req.reflex_rules[*rule_idx];
+                            let reflex_actions = self.execute_actions(&rule.actions);
+                            if rule.stop_after {
+                                return Ok(WatchResult {
+                                    matched: true,
+                                    matched_pattern: None,
+                                    reflex_triggered: Some(rule.name.clone()),
+                                    initial_actions,
+                                    reflex_actions,
+                                    elapsed_us: elapsed_us(total_start),
+                                    actions_us,
+                                    total_cap_us,
+                                    total_ocr_us,
+                                    ocr_runs,
+                                    frames_polled,
+                                    accumulated_diff_lines,
+                                    last_ocr_fast_path,
+                                });
+                            }
+                        }
+                    }
+
+                    // Priority 2: Wake patterns (e.g. mob dead, prompt, alert, level up).
+                    for (orig_pat, low_pat) in &wake_needles {
+                        if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
+                            if !post_match.is_zero() {
+                                precise_sleep(post_match);
+                                if explicit_win && target_hwnd != 0 && !req.capture_occluded_window
+                                {
+                                    cur_occluded =
+                                        Self::is_window_occluded_center(target_hwnd, window_rect);
+                                }
+                                let trailing_dirty = if cur_occluded {
+                                    self.capture
+                                        .poll_window_occluded_hash(
+                                            target_hwnd,
+                                            window_rect,
+                                            eff_crop,
+                                        )
+                                        .map(|h| {
+                                            let c = h != last_hash;
+                                            last_hash = h;
+                                            c
+                                        })
+                                        .unwrap_or(false)
+                                } else {
+                                    self.capture.poll_change(roi_screen, 0).changed
+                                };
+                                if trailing_dirty {
+                                    let _ = run_ocr_diff(cur_occluded, &mut last_dxgi_roi_hash);
+                                }
+                            }
+                            return Ok(WatchResult {
+                                matched: true,
+                                matched_pattern: Some(orig_pat.clone()),
+                                reflex_triggered: None,
+                                initial_actions,
+                                reflex_actions: Vec::new(),
+                                elapsed_us: elapsed_us(total_start),
+                                actions_us,
+                                total_cap_us,
+                                total_ocr_us,
+                                ocr_runs,
+                                frames_polled,
+                                accumulated_diff_lines,
+                                last_ocr_fast_path,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if cur_occluded {
+                precise_sleep(Duration::from_millis(poll_ms as u64));
+            }
+        }
+
+        Ok(WatchResult {
+            matched: false,
+            matched_pattern: None,
+            reflex_triggered: None,
+            initial_actions,
+            reflex_actions: Vec::new(),
+            elapsed_us: elapsed_us(total_start),
+            actions_us,
+            total_cap_us,
+            total_ocr_us,
+            ocr_runs,
+            frames_polled,
+            accumulated_diff_lines,
+            last_ocr_fast_path,
+        })
+    }
+
     /// Flagship compound primitive:
-    /// Act (1..N actions) -> Event-Driven Smart Settlement (ROI-scoped DXGI or Occluded PrintWindow) ->
-    /// Parallel Deep Observe (reusing settled occluded DIB pixels!) -> Stall Detection,
-    /// all in ONE atomic round-trip!
+    /// Act (1..N actions) -> Event-Driven Smart Settlement (ROI-scoped DXGI, Occluded PrintWindow,
+    /// or Prompt-Sentinel Early Exit) -> Parallel Deep Observe (reusing settled frame/OCR!) ->
+    /// Stall Detection, all in ONE atomic round-trip!
     pub fn step(&self, req: &StepRequest) -> Result<StepResult> {
         let total_start = Instant::now();
 
@@ -2205,9 +2744,10 @@ impl CubitEngine {
 
         let resolved_target = resolve_observe_target(&req.observe.target, &self.uia).ok();
         let window_rect = resolved_target.as_ref().map(|r| r.capture_rect);
-        // Scope settlement strictly to `ocr_crop` when provided (for BOTH DXGI and occluded PrintWindow)
+        let eff_crop = window_rect.and_then(|wr| req.observe.effective_ocr_crop(wr));
+        // Scope settlement strictly to `effective_ocr_crop` when provided (for BOTH DXGI and occluded PrintWindow)
         // so ticking clocks, status bars, or button fades outside the content viewport never cause false wakes!
-        let settle_region = match (window_rect, req.observe.ocr_crop) {
+        let settle_region = match (window_rect, eff_crop) {
             (Some(wr), Some(rel)) if !rel.is_empty() => Some(Rect::new(
                 wr.x + rel.x.max(0),
                 wr.y + rel.y.max(0),
@@ -2235,7 +2775,7 @@ impl CubitEngine {
             window_rect
                 .and_then(|r| {
                     self.capture
-                        .poll_window_occluded_hash(target_hwnd, r, req.observe.ocr_crop)
+                        .poll_window_occluded_hash(target_hwnd, r, eff_crop)
                         .ok()
                 })
                 .unwrap_or(0)
@@ -2248,14 +2788,16 @@ impl CubitEngine {
         let actions = self.execute_actions(&req.actions);
         let actions_us = elapsed_us(t_act);
 
-        let extract_only_roi = !req.observe.include_image && req.observe.ocr_crop.is_some();
-        let (settled, observed_change, first_change_us, settle_us, prefetched_frame) =
-            if use_occluded_settle {
-                if let Some(r) = window_rect {
-                    self.wait_until_settled_occluded(
+        let extract_only_roi = !req.observe.include_image && eff_crop.is_some();
+        let (settled, observed_change, first_change_us, settle_us, prefetched_frame, prefetched_ocr) =
+            if req.settle.enabled && !req.settle.stop_on_ocr_contains.is_empty() {
+                if let Some(wr) = window_rect {
+                    self.wait_until_settled_sentinel(
                         target_hwnd,
-                        r,
-                        req.observe.ocr_crop,
+                        wr,
+                        eff_crop,
+                        settle_region,
+                        use_occluded_settle,
                         extract_only_roi,
                         pre_hash,
                         &req.settle,
@@ -2263,12 +2805,28 @@ impl CubitEngine {
                 } else {
                     let (s, o, f, su) =
                         self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
-                    (s, o, f, su, None)
+                    (s, o, f, su, None, None)
+                }
+            } else if use_occluded_settle {
+                if let Some(r) = window_rect {
+                    let (s, o, f, su, pf) = self.wait_until_settled_occluded(
+                        target_hwnd,
+                        r,
+                        eff_crop,
+                        extract_only_roi,
+                        pre_hash,
+                        &req.settle,
+                    );
+                    (s, o, f, su, pf, None)
+                } else {
+                    let (s, o, f, su) =
+                        self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                    (s, o, f, su, None, None)
                 }
             } else {
                 let (s, o, f, su) =
                     self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
-                (s, o, f, su, None)
+                (s, o, f, su, None, None)
             };
 
         if self.flight_recorder.is_running() {
@@ -2281,8 +2839,12 @@ impl CubitEngine {
         }
 
         let prefetched_is_crop = prefetched_frame.is_some() && extract_only_roi;
-        let mut observation =
-            self.observe_inner(&req.observe, prefetched_frame, prefetched_is_crop)?;
+        let mut observation = self.observe_inner(
+            &req.observe,
+            prefetched_frame,
+            prefetched_is_crop,
+            prefetched_ocr,
+        )?;
         observation.timing.actions_us = actions_us;
         observation.timing.first_change_us = first_change_us;
         observation.timing.settle_us = settle_us;

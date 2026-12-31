@@ -877,6 +877,26 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "watch",
+            "description": "Condition-gated local Rust watcher with optional initial_actions and sub-15ms local reflex_rules: monitors ROI changes at <0.1ms DXGI idle cost, runs differential strip OCR only on dirty frames, executes emergency reflexes immediately without an LLM round-trip, and wakes the agent once any wake_on_contains pattern appears in newly rendered lines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object" },
+                    "capture_occluded_window": { "type": "boolean", "default": false },
+                    "ocr_crop": { "type": "object" },
+                    "ocr_crop_norm": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "initial_actions": { "type": "array", "items": { "type": "object" } },
+                    "wake_on_contains": { "type": "array", "items": { "type": "string" } },
+                    "reflex_rules": { "type": "array", "items": { "type": "object" } },
+                    "max_wait_ms": { "type": "integer", "default": 12000 },
+                    "poll_interval_ms": { "type": "integer", "default": 25 },
+                    "min_wait_ms": { "type": "integer", "default": 0 },
+                    "post_match_ms": { "type": "integer", "default": 45 }
+                }
+            }
+        },
+        {
             "name": "benchmark",
             "description": "Run live microsecond latency benchmarks on this machine (DXGI poll, ROI capture, JPEG/PNG encode, SoM overlay, UIA tree, OCR, parallel observe, and optional closed-loop Win32 test target).",
             "inputSchema": {

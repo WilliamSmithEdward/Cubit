@@ -362,6 +362,10 @@ pub struct ObserveOptions {
     /// to crop BEFORE running OCR (skips window chrome/margins and cuts OCR latency by ~50%).
     #[serde(default)]
     pub ocr_crop: Option<Rect>,
+    /// Optional DPI/resize-invariant normalized crop `[x_frac, y_frac, w_frac, h_frac]` in `0.0..=1.0`
+    /// relative to the live window rectangle (used when `ocr_crop` is not set).
+    #[serde(default)]
+    pub ocr_crop_norm: Option<[f32; 4]>,
     /// When true, computes `ocr_diff_text` containing ONLY new/changed OCR lines since the last
     /// observation of this target (ideal for terminals, MUD clients, logs, and chat streams).
     #[serde(default)]
@@ -418,12 +422,44 @@ impl Default for ObserveOptions {
             include_offscreen: false,
             include_ocr: false,
             ocr_crop: None,
+            ocr_crop_norm: None,
             ocr_diff: false,
             auto_ocr_fallback: true,
             capture_occluded_window: false,
             include_events: true,
             include_windows: false,
         }
+    }
+}
+
+/// Resolves an effective window-local pixel crop from either explicit pixel `ocr_crop`
+/// or DPI/resize-invariant normalized `ocr_crop_norm` `[x_frac, y_frac, w_frac, h_frac]`.
+pub fn resolve_effective_ocr_crop(
+    ocr_crop: Option<Rect>,
+    ocr_crop_norm: Option<[f32; 4]>,
+    window_rect: Rect,
+) -> Option<Rect> {
+    if let Some(r) = ocr_crop {
+        if !r.is_empty() {
+            return Some(r);
+        }
+    }
+    let [xf, yf, wf, hf] = ocr_crop_norm?;
+    if window_rect.is_empty() || wf <= 0.0 || hf <= 0.0 {
+        return None;
+    }
+    let x = ((window_rect.width as f32) * xf.clamp(0.0, 0.99)).round() as i32;
+    let y = ((window_rect.height as f32) * yf.clamp(0.0, 0.99)).round() as i32;
+    let w = ((window_rect.width as f32) * wf.clamp(0.01, 1.0)).round() as i32;
+    let h = ((window_rect.height as f32) * hf.clamp(0.01, 1.0)).round() as i32;
+    let clamped_w = w.min(window_rect.width.saturating_sub(x)).max(1);
+    let clamped_h = h.min(window_rect.height.saturating_sub(y)).max(1);
+    Some(Rect::new(x, y, clamped_w, clamped_h))
+}
+
+impl ObserveOptions {
+    pub fn effective_ocr_crop(&self, window_rect: Rect) -> Option<Rect> {
+        resolve_effective_ocr_crop(self.ocr_crop, self.ocr_crop_norm, window_rect)
     }
 }
 
@@ -884,6 +920,14 @@ pub struct SettleOptions {
     /// Hard upper bound on total settlement waiting time.
     #[serde(default = "default_max_wait_ms")]
     pub max_wait_ms: u64,
+    /// Optional case-insensitive prompt/ready sentinels checked against newly appeared OCR lines;
+    /// when any sentinel matches, settlement finishes immediately with 0ms trailing quiet wait.
+    #[serde(default)]
+    pub stop_on_ocr_contains: Vec<String>,
+    /// Minimum milliseconds to wait before evaluating `stop_on_ocr_contains` (useful when a
+    /// terminal echoes typed commands locally in <10ms before the remote response arrives).
+    #[serde(default)]
+    pub min_settle_ms: u64,
 }
 
 fn default_first_change_ms() -> u64 {
@@ -903,8 +947,109 @@ impl Default for SettleOptions {
             first_change_timeout_ms: default_first_change_ms(),
             quiet_ms: default_quiet_ms(),
             max_wait_ms: default_max_wait_ms(),
+            stop_on_ocr_contains: Vec::new(),
+            min_settle_ms: 0,
         }
     }
+}
+
+/// Local sub-15ms reactive reflex executed automatically inside `watch` without an LLM round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchReflexRule {
+    pub name: String,
+    /// Case-insensitive substrings; if any appears in newly rendered OCR lines, `actions` fire immediately.
+    #[serde(default)]
+    pub match_contains: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<Action>,
+    /// Wake caller right after executing the reflex (default true).
+    #[serde(default = "default_true")]
+    pub stop_after: bool,
+}
+
+/// Condition-gated local watcher request: optionally executes `initial_actions`, monitors
+/// ROI pixel updates at <0.1ms DXGI idle cost, runs differential strip OCR only on dirty frames,
+/// executes local reflex rules immediately, and wakes the agent once a target pattern appears.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchRequest {
+    #[serde(default)]
+    pub target: ObserveTarget,
+    #[serde(default)]
+    pub capture_occluded_window: bool,
+    #[serde(default)]
+    pub ocr_crop: Option<Rect>,
+    #[serde(default)]
+    pub ocr_crop_norm: Option<[f32; 4]>,
+    #[serde(default)]
+    pub initial_actions: Vec<Action>,
+    /// Case-insensitive substrings against newly appeared OCR lines that wake the caller.
+    #[serde(default)]
+    pub wake_on_contains: Vec<String>,
+    /// Highest-priority local reflex rules (e.g., emergency flee/cancel) evaluated before `wake_on_contains`.
+    #[serde(default)]
+    pub reflex_rules: Vec<WatchReflexRule>,
+    /// Hard wall-clock timeout in milliseconds (default 12000, max 60000).
+    #[serde(default = "default_watch_max_wait_ms")]
+    pub max_wait_ms: u64,
+    /// DXGI / occluded poll cadence in milliseconds (default 25).
+    #[serde(default = "default_watch_poll_ms")]
+    pub poll_interval_ms: u64,
+    /// Minimum milliseconds after `initial_actions` before evaluating wake triggers (skips local echo).
+    #[serde(default)]
+    pub min_wait_ms: u64,
+    /// Small trailing coalesce window after a wake match to capture immediate companion lines (default 45ms).
+    #[serde(default = "default_watch_post_match_ms")]
+    pub post_match_ms: u64,
+}
+
+fn default_watch_max_wait_ms() -> u64 {
+    12_000
+}
+fn default_watch_poll_ms() -> u64 {
+    25
+}
+fn default_watch_post_match_ms() -> u64 {
+    45
+}
+
+impl Default for WatchRequest {
+    fn default() -> Self {
+        Self {
+            target: ObserveTarget::Foreground,
+            capture_occluded_window: false,
+            ocr_crop: None,
+            ocr_crop_norm: None,
+            initial_actions: Vec::new(),
+            wake_on_contains: Vec::new(),
+            reflex_rules: Vec::new(),
+            max_wait_ms: default_watch_max_wait_ms(),
+            poll_interval_ms: default_watch_poll_ms(),
+            min_wait_ms: 0,
+            post_match_ms: default_watch_post_match_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchResult {
+    pub matched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reflex_triggered: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub initial_actions: Vec<ActionOutcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub reflex_actions: Vec<ActionOutcome>,
+    pub elapsed_us: u64,
+    pub actions_us: u64,
+    pub total_cap_us: u64,
+    pub total_ocr_us: u64,
+    pub ocr_runs: u32,
+    pub frames_polled: u32,
+    pub accumulated_diff_lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_ocr_fast_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
