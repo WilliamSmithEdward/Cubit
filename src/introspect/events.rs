@@ -195,6 +195,23 @@ impl EventMonitor {
         global_log().seq.load(Ordering::Acquire)
     }
 
+    /// Checks whether any desktop event newer than `since_seq` occurred (optionally filtered to
+    /// `target_pid` so unrelated background apps never stall window-scoped settlement), returning
+    /// `(matched, latest_global_seq)`.
+    pub fn has_event_since_for_pid(&self, since_seq: u64, target_pid: Option<u32>) -> (bool, u64) {
+        let log = global_log();
+        let cur = log.seq.load(Ordering::Acquire);
+        if cur == since_seq {
+            return (false, cur);
+        }
+        let Some(pid) = target_pid.filter(|&p| p != 0) else {
+            return (true, cur);
+        };
+        let guard = log.events.lock();
+        let matched = guard.iter().rev().take_while(|e| e.seq > since_seq).any(|e| e.pid == pid);
+        (matched, cur)
+    }
+
     /// Returns events newer than the last drain call and advances the read cursor.
     pub fn drain_recent(&self, max_items: usize) -> Vec<DesktopEvent> {
         let since = self.last_read_seq.load(Ordering::Acquire);

@@ -347,15 +347,32 @@ impl CubitEngine {
         self.observe_inner(opts, None, false, None)
     }
 
-    fn is_window_occluded_center(target_hwnd: u64, rect: Rect) -> bool {
-        if target_hwnd == 0 || rect.is_empty() {
+    /// Checks 5 inset points (center + 4 corners) of `roi` (~8us total) so partial overlap along
+    /// any edge of the target ROI immediately switches capture from DXGI to occluded `PrintWindow`
+    /// rather than leaking pixels from an overlapping neighbor window.
+    fn is_window_roi_occluded(target_hwnd: u64, roi: Rect) -> bool {
+        if target_hwnd == 0 || roi.is_empty() {
             return false;
         }
-        let center = rect.center();
-        match crate::introspect::windows::fast_top_window_hwnd_pid_at_point(center) {
-            Some((top_hwnd, _)) => top_hwnd != target_hwnd,
-            None => false,
+        let dx = (roi.width / 10).clamp(4, 32).min((roi.width / 2).max(1));
+        let dy = (roi.height / 10).clamp(4, 32).min((roi.height / 2).max(1));
+        let pts = [
+            roi.center(),
+            Point::new(roi.x + dx, roi.y + dy),
+            Point::new(roi.right() - 1 - dx, roi.y + dy),
+            Point::new(roi.x + dx, roi.bottom() - 1 - dy),
+            Point::new(roi.right() - 1 - dx, roi.bottom() - 1 - dy),
+        ];
+        for pt in pts {
+            if let Some((top_hwnd, _)) =
+                crate::introspect::windows::fast_top_window_hwnd_pid_at_point(pt)
+            {
+                if top_hwnd != target_hwnd {
+                    return true;
+                }
+            }
         }
+        false
     }
 
     fn observe_inner(
@@ -425,12 +442,29 @@ impl CubitEngine {
                 | ObserveTarget::WindowTitle { .. }
                 | ObserveTarget::ProcessName { .. }
         );
+        let eff_ocr_crop = opts.effective_ocr_crop(capture_rect);
+        let check_roi = if !opts.include_image {
+            eff_ocr_crop
+                .and_then(|rel| {
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    capture_rect.intersect(Rect::new(
+                        capture_rect.x + rel.x.max(0),
+                        capture_rect.y + rel.y.max(0),
+                        rel.width,
+                        rel.height,
+                    ))
+                })
+                .unwrap_or(capture_rect)
+        } else {
+            capture_rect
+        };
         let use_occluded_capture = target_hwnd != 0
             && target_responsive
             && (opts.capture_occluded_window
-                || (explicit_window_target && Self::is_window_occluded_center(target_hwnd, capture_rect)));
+                || (explicit_window_target && Self::is_window_roi_occluded(target_hwnd, check_roi)));
 
-        let eff_ocr_crop = opts.effective_ocr_crop(capture_rect);
         let dxgi_direct_ocr_roi =
             if !use_occluded_capture && !opts.include_image && prefetched_frame.is_none() {
                 eff_ocr_crop.and_then(|rel| {
@@ -882,6 +916,16 @@ impl CubitEngine {
         pre_event_seq: u64,
         opts: &SettleOptions,
     ) -> (bool, bool, Option<u64>, u64) {
+        self.wait_until_settled_for_pid(region, None, pre_event_seq, opts)
+    }
+
+    pub fn wait_until_settled_for_pid(
+        &self,
+        region: Option<Rect>,
+        target_pid: Option<u32>,
+        pre_event_seq: u64,
+        opts: &SettleOptions,
+    ) -> (bool, bool, Option<u64>, u64) {
         if !opts.enabled {
             return (true, false, None, 0);
         }
@@ -923,11 +967,9 @@ impl CubitEngine {
             };
 
             let poll = self.capture.poll_change(region, rem_ms);
-            let cur_ev_seq = self.events.current_seq();
-            let event_fired = cur_ev_seq != last_ev_seq;
-            if event_fired {
-                last_ev_seq = cur_ev_seq;
-            }
+            let (event_fired, cur_ev_seq) =
+                self.events.has_event_since_for_pid(last_ev_seq, target_pid);
+            last_ev_seq = cur_ev_seq;
 
             if poll.changed || event_fired {
                 if !observed_change {
@@ -2347,10 +2389,18 @@ impl CubitEngine {
                     let cur_lines: Vec<String> =
                         o_pair.0.lines.iter().map(|l| l.text.clone()).collect();
                     let (new_lines, _) = extract_ocr_diff_lines(&baseline_lines, &cur_lines);
-                    let hit = new_lines.iter().any(|ln| {
-                        let low = ln.to_ascii_lowercase();
-                        needles.iter().any(|n| low.contains(n))
-                    });
+                    // Check only the trailing 2 non-empty newly appeared lines so a wrapped prompt
+                    // at the bottom triggers immediately while an older prompt near the top never
+                    // causes premature exit on a partial render chunk.
+                    let hit = new_lines
+                        .iter()
+                        .rev()
+                        .filter(|ln| !ln.trim().is_empty())
+                        .take(2)
+                        .any(|ln| {
+                            let low = ln.to_ascii_lowercase();
+                            needles.iter().any(|n| low.contains(n))
+                        });
                     latest_frame = Some(f_pair);
                     latest_ocr = Some(o_pair);
                     if hit {
@@ -2412,9 +2462,10 @@ impl CubitEngine {
                 | ObserveTarget::WindowTitle { .. }
                 | ObserveTarget::ProcessName { .. }
         );
+        let occ_roi = roi_screen.unwrap_or(window_rect);
         let use_occluded = target_hwnd != 0
             && (req.capture_occluded_window
-                || (explicit_win && Self::is_window_occluded_center(target_hwnd, window_rect)))
+                || (explicit_win && Self::is_window_roi_occluded(target_hwnd, occ_roi)))
             && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
 
         let mut total_cap_us = 0u64;
@@ -2430,6 +2481,7 @@ impl CubitEngine {
             .get(&target_hwnd)
             .cloned()
             .unwrap_or_default();
+        let had_prior_baseline = !cur_known_lines.is_empty();
         if cur_known_lines.is_empty() {
             let t_cap = Instant::now();
             let base_frame_opt = if use_occluded {
@@ -2511,7 +2563,12 @@ impl CubitEngine {
             .collect();
 
         let mut accumulated_diff_lines: Vec<String> = Vec::new();
-        let mut pending_eval = false;
+        // Zero-gap inter-turn backlog check: if we already have a cached OCR baseline from a prior
+        // step/watch turn and are continuing to watch without initial actions, immediately inspect
+        // the current live frame so events that arrived during the inter-turn thinking gap wake in
+        // ~25ms instead of timing out!
+        let mut pending_eval = had_prior_baseline && req.initial_actions.is_empty();
+        let mut skip_next_coalesce = pending_eval;
         let mut last_dxgi_roi_hash: u64 = 0;
         let mut cur_occluded = use_occluded;
 
@@ -2561,11 +2618,11 @@ impl CubitEngine {
         while Instant::now() < deadline {
             frames_polled += 1;
 
-            // Dynamically re-check Z-order occlusion (~2us via WindowFromPoint) so if the user
-            // brings another window over our target mid-watch, we seamlessly switch to PrintWindow
-            // instead of accidentally reading foreign foreground pixels via DXGI!
+            // Dynamically re-check 5-point ROI Z-order occlusion (~8us via WindowFromPoint) so if
+            // another window covers ANY corner or edge of the target ROI mid-watch, we seamlessly
+            // switch to PrintWindow instead of leaking foreign foreground pixels via DXGI!
             if explicit_win && target_hwnd != 0 && !req.capture_occluded_window {
-                let now_occ = Self::is_window_occluded_center(target_hwnd, window_rect);
+                let now_occ = Self::is_window_roi_occluded(target_hwnd, occ_roi);
                 if now_occ != cur_occluded {
                     cur_occluded = now_occ;
                     if cur_occluded {
@@ -2581,23 +2638,25 @@ impl CubitEngine {
             }
 
             let mut changed = false;
-            if cur_occluded {
-                if let Ok(h) = self
-                    .capture
-                    .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
-                {
-                    if last_hash != 0 && h != last_hash {
+            if !pending_eval {
+                if cur_occluded {
+                    if let Ok(h) = self
+                        .capture
+                        .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                    {
+                        if last_hash != 0 && h != last_hash {
+                            changed = true;
+                        }
+                        last_hash = h;
+                    }
+                } else {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, poll_ms as u128) as u32;
+                    if self.capture.poll_change(roi_screen, rem).changed {
                         changed = true;
                     }
-                    last_hash = h;
-                }
-            } else {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(1, poll_ms as u128) as u32;
-                if self.capture.poll_change(roi_screen, rem).changed {
-                    changed = true;
                 }
             }
 
@@ -2605,25 +2664,29 @@ impl CubitEngine {
                 pending_eval = true;
             }
 
-            if pending_eval && watch_start.elapsed() >= min_wait {
+            if pending_eval && (skip_next_coalesce || watch_start.elapsed() >= min_wait) {
                 pending_eval = false;
-                // Brief 18ms burst coalesce so multi-line combat/server frames paint together.
-                precise_sleep(Duration::from_millis(18));
-                if explicit_win && target_hwnd != 0 && !req.capture_occluded_window {
-                    let now_occ = Self::is_window_occluded_center(target_hwnd, window_rect);
-                    if now_occ && !cur_occluded {
-                        cur_occluded = true;
-                    }
-                }
-                if cur_occluded {
-                    if let Ok(h) = self
-                        .capture
-                        .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
-                    {
-                        last_hash = h;
-                    }
+                if skip_next_coalesce {
+                    skip_next_coalesce = false;
                 } else {
-                    let _ = self.capture.poll_change(roi_screen, 0);
+                    // Brief 18ms burst coalesce so multi-line combat/server frames paint together.
+                    precise_sleep(Duration::from_millis(18));
+                    if explicit_win && target_hwnd != 0 && !req.capture_occluded_window {
+                        let now_occ = Self::is_window_roi_occluded(target_hwnd, occ_roi);
+                        if now_occ && !cur_occluded {
+                            cur_occluded = true;
+                        }
+                    }
+                    if cur_occluded {
+                        if let Ok(h) = self
+                            .capture
+                            .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                        {
+                            last_hash = h;
+                        }
+                    } else {
+                        let _ = self.capture.poll_change(roi_screen, 0);
+                    }
                 }
 
                 let fresh = run_ocr_diff(cur_occluded, &mut last_dxgi_roi_hash);
@@ -2667,7 +2730,7 @@ impl CubitEngine {
                                 if explicit_win && target_hwnd != 0 && !req.capture_occluded_window
                                 {
                                     cur_occluded =
-                                        Self::is_window_occluded_center(target_hwnd, window_rect);
+                                        Self::is_window_roi_occluded(target_hwnd, occ_roi);
                                 }
                                 let trailing_dirty = if cur_occluded {
                                     self.capture
@@ -2757,17 +2820,26 @@ impl CubitEngine {
             (wr, _) => wr,
         };
         let target_hwnd = resolved_target.as_ref().map(|r| r.target_hwnd).unwrap_or(0);
+        let target_pid = resolved_target
+            .as_ref()
+            .and_then(|r| r.target_window.as_ref().map(|w| w.pid))
+            .filter(|&p| p != 0);
         let explicit_win = matches!(
             req.observe.target,
             ObserveTarget::WindowHwnd { .. }
                 | ObserveTarget::WindowTitle { .. }
                 | ObserveTarget::ProcessName { .. }
         );
+        let occ_check_roi = if !req.observe.include_image {
+            settle_region.or(window_rect)
+        } else {
+            window_rect
+        };
         let use_occluded_settle = target_hwnd != 0
             && (req.observe.capture_occluded_window
                 || (explicit_win
-                    && window_rect
-                        .map(|r| Self::is_window_occluded_center(target_hwnd, r))
+                    && occ_check_roi
+                        .map(|r| Self::is_window_roi_occluded(target_hwnd, r))
                         .unwrap_or(false)))
             && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
 
@@ -2803,8 +2875,12 @@ impl CubitEngine {
                         &req.settle,
                     )
                 } else {
-                    let (s, o, f, su) =
-                        self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                    let (s, o, f, su) = self.wait_until_settled_for_pid(
+                        settle_region,
+                        target_pid,
+                        pre_event_seq,
+                        &req.settle,
+                    );
                     (s, o, f, su, None, None)
                 }
             } else if use_occluded_settle {
@@ -2819,13 +2895,21 @@ impl CubitEngine {
                     );
                     (s, o, f, su, pf, None)
                 } else {
-                    let (s, o, f, su) =
-                        self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                    let (s, o, f, su) = self.wait_until_settled_for_pid(
+                        settle_region,
+                        target_pid,
+                        pre_event_seq,
+                        &req.settle,
+                    );
                     (s, o, f, su, None, None)
                 }
             } else {
-                let (s, o, f, su) =
-                    self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
+                let (s, o, f, su) = self.wait_until_settled_for_pid(
+                    settle_region,
+                    target_pid,
+                    pre_event_seq,
+                    &req.settle,
+                );
                 (s, o, f, su, None, None)
             };
 
