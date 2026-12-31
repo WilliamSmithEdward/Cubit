@@ -1,4 +1,5 @@
 pub mod events;
+pub mod forensics;
 pub mod ocr;
 pub mod uia;
 pub mod win32_fast;

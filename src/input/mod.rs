@@ -2,6 +2,7 @@ pub mod keys;
 
 use crate::dpi::{init_dpi_awareness, precise_sleep, to_virtual_desktop_normalized};
 use crate::input::keys::{KeySpec, parse_key_chord, parse_single_key};
+use crate::introspect::forensics::ProcessForensicsTracker;
 use crate::introspect::windows::{
     WindowAuthInfo, auth_info_at_point, auth_info_for_hwnd, fast_foreground_hwnd_pid,
     get_cursor_state, get_window_title, hwnd_thread_id, list_windows,
@@ -10,6 +11,7 @@ use crate::types::{GuardrailsConfig, MouseButton, Point};
 use anyhow::{Result, anyhow};
 use parking_lot::{Mutex, RwLock};
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -29,6 +31,7 @@ const WHEEL_DELTA: i32 = 120;
 /// batched single-syscall Unicode typing, post-move verification, and safety guardrails.
 pub struct InputController {
     guardrails: RwLock<GuardrailsConfig>,
+    forensics: Arc<ProcessForensicsTracker>,
     /// Tracks where Cubit last intentionally positioned the cursor AND explicit pre-script idle host
     /// cursors (to avoid false positives when VM/RDP/Parsec drivers snap back to idle host coords).
     last_agent_cursor: Mutex<Option<(Point, Instant)>>,
@@ -41,9 +44,14 @@ pub struct InputController {
 
 impl InputController {
     pub fn new() -> Self {
+        Self::new_with_forensics(Arc::new(ProcessForensicsTracker::new()))
+    }
+
+    pub fn new_with_forensics(forensics: Arc<ProcessForensicsTracker>) -> Self {
         init_dpi_awareness();
         Self {
             guardrails: RwLock::new(GuardrailsConfig::default()),
+            forensics,
             last_agent_cursor: Mutex::new(None),
             idle_host_cursors: Mutex::new(Vec::new()),
             held_mouse_buttons: Mutex::new(Vec::new()),
@@ -162,8 +170,9 @@ impl InputController {
     }
 
     /// Checks whether a resolved `WindowAuthInfo` satisfies the active authorization policy,
-    /// including owned child dialogs (`GA_ROOTOWNER` / `GW_OWNER`) and same-thread transient menus/dropdowns.
-    fn is_auth_info_authorized(cfg: &GuardrailsConfig, info: &WindowAuthInfo, title: &str) -> bool {
+    /// including owned child dialogs (`GA_ROOTOWNER` / `GW_OWNER`), same-thread transient menus/dropdowns,
+    /// and descendant child processes (`msedgewebview2.exe`, `xlide-engine.exe`) when enabled.
+    fn is_auth_info_authorized(&self, cfg: &GuardrailsConfig, info: &WindowAuthInfo, title: &str) -> bool {
         let has_explicit_rules = Self::has_explicit_auth_rules(cfg);
 
         if !cfg.require_authorization && !has_explicit_rules {
@@ -194,6 +203,15 @@ impl InputController {
         }
         if cfg.allowed_pid == Some(info.pid) || cfg.authorized_pids.contains(&info.pid) {
             return true;
+        }
+        if cfg.include_child_processes && info.pid != 0 {
+            let mut root_pids = cfg.authorized_pids.clone();
+            if let Some(p) = cfg.allowed_pid {
+                root_pids.push(p);
+            }
+            if !root_pids.is_empty() && self.forensics.is_pid_in_tree(info.pid, &root_pids) {
+                return true;
+            }
         }
         if !cfg.authorized_title_patterns.is_empty() {
             let matches_title = |t: &str| -> bool {
@@ -271,7 +289,7 @@ impl InputController {
                 info.root_hwnd as *mut std::ffi::c_void,
             ))
         };
-        if !Self::is_auth_info_authorized(&cfg, &info, &title) {
+        if !self.is_auth_info_authorized(&cfg, &info, &title) {
             let display_title = if title.is_empty() {
                 get_window_title(windows::Win32::Foundation::HWND(
                     info.root_hwnd as *mut std::ffi::c_void,
@@ -321,7 +339,7 @@ impl InputController {
                         info.root_hwnd as *mut std::ffi::c_void,
                     ))
                 };
-                if !Self::is_auth_info_authorized(&cfg, &info, &title) {
+                if !self.is_auth_info_authorized(&cfg, &info, &title) {
                     let display_title = if title.is_empty() {
                         get_window_title(windows::Win32::Foundation::HWND(
                             info.root_hwnd as *mut std::ffi::c_void,
@@ -355,7 +373,7 @@ impl InputController {
                         info.root_hwnd as *mut std::ffi::c_void,
                     ))
                 };
-                if !Self::is_auth_info_authorized(&cfg, &info, &title) {
+                if !self.is_auth_info_authorized(&cfg, &info, &title) {
                     let display_title = if title.is_empty() {
                         get_window_title(windows::Win32::Foundation::HWND(
                             info.root_hwnd as *mut std::ffi::c_void,

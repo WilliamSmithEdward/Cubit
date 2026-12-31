@@ -1,6 +1,8 @@
 pub mod dxgi;
 pub mod encode;
+pub mod flight_recorder;
 pub mod gdi;
+pub mod oracle;
 pub mod overlay;
 
 use crate::capture::dxgi::DxgiManager;

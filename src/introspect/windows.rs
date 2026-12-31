@@ -21,10 +21,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUITHREADINFO, GW_OWNER, GetAncestor,
     GetClassNameW, GetClientRect, GetClipCursor, GetCursorInfo, GetForegroundWindow,
     GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SW_SHOW, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, WM_NULL, WindowFromPoint,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WM_NULL, WindowFromPoint,
 };
 use windows::core::PWSTR;
 
@@ -702,6 +703,30 @@ pub fn focus_window_hwnd(hwnd_raw: u64) -> Result<()> {
         }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        // When Windows Foreground Lock prevents a background daemon from raising a window via
+        // SetForegroundWindow, briefly toggling TOPMOST -> NOTOPMOST brings the authorized window
+        // to the top of normal Z-order cleanly without AttachThreadInput deadlock risks.
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     Ok(())
 }

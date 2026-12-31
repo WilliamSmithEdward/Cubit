@@ -436,6 +436,12 @@ impl UiaWorkerState {
             total_visited += 1;
 
             let mut node = extract_cached_node(&elem, depth);
+            if node.hwnd == 0 && opts.root_hwnd != 0 {
+                // Chromium/WebView2/NetUIHWND DOM children report NativeWindowHandle == 0;
+                // inherit the snapshot's root HWND so safety guardrails and unocclusion map
+                // them cleanly to their real owning window & PID even when running in background!
+                node.hwnd = opts.root_hwnd;
+            }
             if !opts.include_offscreen && depth > 0 && node.is_offscreen {
                 continue;
             }
@@ -918,7 +924,19 @@ unsafe fn cached_bool_prop(
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
-    let cleaned = s.replace(['\r', '\n', '\t'], " ");
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect();
     if cleaned.chars().count() <= max_chars {
         cleaned
     } else {

@@ -9,9 +9,10 @@ Conventional GUI automation pipelines stall agents through cold process starts, 
 - **Warm GPU Desktop Duplication (`IDXGIOutputDuplication` + D3D11):** Keeps a persistent VRAM desktop cache, drains queued DWM presents to avoid stale frames, uses hardware `GetFrameDirtyRects` for zero-CPU-copy change detection, and transfers only the requested ROI via `CopySubresourceRegion` into an uninitialized readback buffer. Automatically recovers from `DXGI_ERROR_ACCESS_LOST` and falls back to GDI `BitBlt` or `PrintWindow(PW_RENDERFULLCONTENT)` (for capturing occluded windows).
 - **Two-Tier Hybrid Introspection + Embedded WebView2/Monaco Island Splicing (`win32_fast` + `uia_island`):**
   - **Tier 0 (`win32_fast`):** Native Win32 `EnumChildWindows` with zero-allocation stack class classification, kernel `GetWindowTextW` / stack-buffered `SendMessageTimeoutW(SMTO_ABORTIFHUNG)`, true ancestor-chain scroll-viewport clipping, sub-item extraction (`ListBox` `ListItem`, `SysTabControl32` `TabItem`, `Slider` ranges), and automatic transient popup detection (`#32768` native context menus via `MN_GETHMENU` + `GetMenuItemRect`, dropped-down `ComboLBox` lists, and `tooltips_class32` hover tooltips). Introspects 80+ native controls in **~0.7-1.6 ms** (30x-50x faster than COM UIA) and resolves live `@eN` rects in ~2 microseconds.
+  - **Dual-Surface Sibling Z-Order Occlusion & Direct `Chrome_RenderWidgetHostHWND` / Office Island Splicing (`win32_fast+uia_island`):** When a native Win32 host window (such as the Office VBA Editor `VBE`) embeds a composited child overlay (`XlideEditorOverlay` -> `Chrome_RenderWidgetHostHWND`, Excel's `NetUIHWND` Ribbon, or `MsoCommandBar` toolbars), Cubit culls covered lower-Z native sibling controls underneath the overlay so phantom occluded `@eN` targets are never emitted, bypasses slow legacy outer-frame MSAA bridges by jumping straight into `Chrome_RenderWidgetHostHWND` (~10 ms for 140+ live Monaco DOM controls), inherits `root_hwnd` on `NativeWindowHandle == 0` DOM nodes for zero-focus-theft background UIA automation, and filters offscreen-parked ghost palettes (`-20000,-20000`).
   - **Sub-25ms Deadlocked UI-Thread Detection & Zero-Message Kernel-Only Mode (`win32_fast(pump_blocked)`):** Probes `WM_NULL` in 25ms (200x faster than Windows' 5-second `IsHungAppWindow` threshold). Even when an application's UI thread is completely deadlocked inside a kernel wait or cross-process synchronous RPC, Cubit automatically switches into non-blocking kernel-only mode (`win32k` control tree, rectangles, and kernel captions with zero messages sent to the hung thread and automatic DWM capture fallback instead of `PrintWindow`), surfacing `UI MESSAGE PUMP BLOCKED` / `UNBLOCKED` transitions directly in cross-process `CAUSAL_DELTAS`.
-  - **Multi-Process Causal Workspace Observer (`observe_workspace` & `step_workspace`):** Introspects all authorized or matching windows across separate OS processes simultaneously into **one unified `@e1..@eN` reference namespace**, computes cross-process causal deltas since the last turn (`CAUSAL_DELTAS`), and optionally composes a multi-window Set-of-Marks visual contact sheet so an AI agent sees cross-application state ripples in a single ~2-5 ms round-trip.
-  - **Hybrid Embedded Island Splicing (`win32_fast+uia_island`):** When a native Win32 host window (such as the Office VBA Editor `VBE`) embeds a composited child surface (such as a WebView2 / Monaco editor `Chrome_WidgetWin_0` or XAML island), Cubit captures the native Win32 controls in sub-millisecond time and automatically splices bounded Single-RPC COM UIA subtrees for each outermost composited island into one unified `@e1..@eN` tree.
+  - **Multi-Process Causal Workspace Observer + ~3us OS Process Forensics & Visual Anomaly Oracle (`observe_workspace` & `step_workspace`):** Introspects all authorized windows across separate OS processes simultaneously into **one unified `@e1..@eN` reference namespace** (compressing unchanged windows to 1-line `[UNCHANGED]` markers in diff mode to cut LLM tokens and loop latency), fuses ~3-microsecond OS process forensics (`GetGuiResources` GDI/USER handle leak detection, `GetProcessTimes` CPU% distinguishing `SPIN_HANG` vs `0%-CPU WAIT_DEADLOCK`, `GetExitCodeProcess` NTSTATUS crash exit codes like `0xC0000005 STATUS_ACCESS_VIOLATION`, and automatic descendant PID discovery for `msedgewebview2.exe` / companion analyzers), and runs 1-frame DXGI visual-vs-geometry audits catching blank/dead unpainted surfaces and orphaned topmost overlays.
+  - **Retroactive Pre-Failure Flight Recorder (`flight_recorder` / `cubit flight`):** Maintains a bounded dirty-rect-gated rolling frame ring buffer in the warm daemon (zero idle overhead when stopped) plus automatic step bookmarks, letting an agent dump a timestamped pre-failure replay contact sheet and event timeline *after* a non-deterministic crash, hang, or visual tear occurs.
   - **Tier 1 (Adaptive Single-RPC COM UIA):** For pure composited apps (Chromium, Electron, VS Code, WPF, WinUI3), pulls bounded trees in a single `TreeScope_Subtree` COM RPC call, automatically switching to budgeted BFS on giant DOMs, backed by `IUIAutomation2` connection/transaction timeouts (200ms / 350ms) and hard caller watchdogs.
   - **Parallel Execution, Cursor Diagnostics & `EvalDigest`:** Runs capture and introspection concurrently across OS threads, surfaces `ClipCursor` confinement, active `SetCapture` locks, and modal `GUI_INMENUMODE` / `GUI_INMOVESIZE` states in `CursorState` and `Diagnostics`, and supports `ax_format: "digest"` to minimize LLM evaluation latency.
 - **Native Windows WinRT OCR (`Windows.Media.Ocr`):** Extracts word-level and line-level absolute screen coordinates with zero external downloads, with `auto_ocr_fallback` when UIA is sparse or times out (games, canvases, custom renderers).
@@ -55,8 +56,9 @@ The binary is built at `target/release/cubit.exe`.
 
 | Tool | Purpose |
 | --- | --- |
-| `observe_workspace` | Multi-process causal workspace snapshot across separate OS processes with unified `@e1..@eN` refs, cross-process `CAUSAL_DELTAS`, and optional multi-window SoM contact sheet |
-| `step_workspace` | Execute 1..N actions (`hover`, `staged_drag`, `scroll_until_visible`, `set_slider`, `click`, `type_text`, etc.), wait for desktop settlement, and return cross-process causal deltas |
+| `observe_workspace` | Multi-process causal workspace snapshot across separate OS processes with unified `@e1..@eN` refs, cross-process `CAUSAL_DELTAS`, ~3us OS process forensics, visual anomaly auditing, and optional SoM contact sheet |
+| `step_workspace` | Execute 1..N actions (`hover`, `staged_drag`, `scroll_until_visible`, `set_slider`, `click`, `uia_invoke`, `uia_select`, `type_text`, etc.), wait for desktop settlement, and return cross-process causal deltas + forensics |
+| `flight_recorder` | Retroactive pre-failure rolling ring buffer in the warm daemon (`start`, `stop`, `status`, `dump` timestamped replay contact sheet + event timeline) |
 | `observe` | Parallel screen snip + hybrid `win32_fast`/UIA tree (`@eN` refs, `compact`/`diff`/`digest`/`json`) + SoM/grid overlay + WinRT OCR + WinEvents + anti-stall diagnostics |
 | `step` | Execute 1..N actions, wait for event-driven visual settlement, run parallel `observe`, and report stall/change diagnostics in one call |
 | `run_script` | Execute local interwoven mouse/keyboard/`KeyScript`/`EnsureFocus` pipelines with live semantic selectors, `If` branching, `RepeatUntil` loops, `Assert`, and `Checkpoint` |
@@ -89,14 +91,18 @@ cubit burst --target foreground --count 6 --skip 1 --interval-ms 40 --contact-sh
 # Run live benchmarks (add --closed-loop to test against built-in Win32 target)
 cubit bench --iterations 15 --closed-loop
 
-# Observe all authorized workspace processes at once (+ optional Set-of-Marks multi-window contact sheet)
-cubit workspace --contact-sheet --out workspace.jpg
+# Observe all authorized workspace processes (+ visual anomaly audit + Set-of-Marks contact sheet)
+cubit workspace --visual-audit --contact-sheet --out workspace.jpg
 
-# Execute an exploratory action and immediately inspect cross-process causal deltas
-cubit step --workspace --diff '[{"action":"hover","target":"@e4","dwell_ms":160}]'
+# Execute an exploratory action and immediately inspect cross-process causal deltas + forensics
+cubit step --workspace --diff --visual-audit '[{"action":"hover","target":"@e4","dwell_ms":160}]'
 
-# Launch a blind, non-deterministic 6-process IDE + multi-Office-host mystery troubleshooting session
-cubit launch-mystery --level 4
+# Arm the daemon's retroactive pre-failure Flight Recorder and dump a replay contact sheet on anomaly
+cubit flight start --max-frames 24 --interval-ms 120
+cubit flight dump --last-n 12 --out replay.jpg
+
+# Launch a blind, non-deterministic 7-process IDE + dual-Office-host + WebView2 anomaly troubleshooting session
+cubit launch-mystery --level 5
 
 # Run the 20-tier chaotic seeded Fuzz UI, OS-mutation, rich-interaction, and multi-process gauntlet
 cubit fuzz --seed 2026 --tier 0 --mode auto --strategy hardware

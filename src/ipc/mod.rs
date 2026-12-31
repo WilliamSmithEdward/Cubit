@@ -6,8 +6,9 @@ use crate::engine::CubitEngine;
 use crate::mystery_lab::{launch_mystery_session, query_mystery_status, stop_mystery_session};
 use crate::script::ScriptRequest;
 use crate::types::{
-    Action, BurstCaptureOptions, GuardrailsConfig, ObserveOptions, ObserveTarget, Point,
-    StepRequest, WaitCondition, WorkspaceObserveOptions, WorkspaceStepRequest,
+    Action, BurstCaptureOptions, FlightRecorderOptions, GuardrailsConfig, ObserveOptions,
+    ObserveTarget, Point, StepRequest, WaitCondition, WorkspaceObserveOptions,
+    WorkspaceStepRequest,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,30 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
             let cfg: GuardrailsConfig = serde_json::from_value(params)?;
             engine.set_guardrails(cfg.clone());
             Ok(serde_json::to_value(cfg)?)
+        }
+        "flight_recorder" => {
+            let action = params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            match action {
+                "start" => {
+                    let opts: FlightRecorderOptions = params
+                        .get("options")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_else(|| serde_json::from_value(params.clone()).unwrap_or_default());
+                    Ok(serde_json::to_value(engine.flight_recorder_start(opts))?)
+                }
+                "stop" => Ok(serde_json::to_value(engine.flight_recorder_stop())?),
+                "dump" => {
+                    let last_n = params.get("last_n").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+                    let max_width = params.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1440) as u32;
+                    Ok(serde_json::to_value(engine.flight_recorder_dump(last_n, max_width)?)?)
+                }
+                _ => Ok(serde_json::to_value(engine.flight_recorder_status())?),
+            }
         }
         "launch_mystery" => {
             let level = params.get("level").and_then(|v| v.as_u64()).unwrap_or(3) as u8;

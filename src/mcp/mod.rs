@@ -2,7 +2,8 @@ use crate::engine::CubitEngine;
 use crate::ipc::dispatch_rpc;
 use crate::script::ScriptResult;
 use crate::types::{
-    BurstCaptureResult, ObserveResult, StepResult, WorkspaceObserveResult, WorkspaceStepResult,
+    BurstCaptureResult, FlightRecorderDump, ObserveResult, StepResult, WorkspaceObserveResult,
+    WorkspaceStepResult,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -161,6 +162,22 @@ fn execute_mcp_tool(engine: &CubitEngine, tool: &str, args: Value) -> Value {
             },
             Err(e) => mcp_error(&e.to_string()),
         },
+        "flight_recorder" => {
+            let is_dump = args.get("action").and_then(|v| v.as_str()) == Some("dump");
+            match dispatch_rpc(engine, "flight_recorder", args) {
+                Ok(v) if is_dump => match serde_json::from_value::<FlightRecorderDump>(v) {
+                    Ok(dump) => format_flight_dump_mcp(&dump),
+                    Err(e) => mcp_error(&e.to_string()),
+                },
+                Ok(v) => json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                    }]
+                }),
+                Err(e) => mcp_error(&e.to_string()),
+            }
+        }
         other => match dispatch_rpc(engine, other, args) {
             Ok(v) => json!({
                 "content": [{
@@ -424,11 +441,66 @@ pub fn format_workspace_text(ws: &WorkspaceObserveResult) -> String {
             s.push_str(&format!("  * {line}\n"));
         }
     }
+    if !ws.process_telemetry.is_empty() {
+        s.push_str("PROCESS_FORENSICS:\n");
+        for p in &ws.process_telemetry {
+            if !p.alive {
+                s.push_str(&format!("  ! pid={} [{}] {}\n", p.pid, p.process_name, p.status));
+            } else {
+                s.push_str(&format!(
+                    "  pid={} [{}] cpu={:.1}% mem={}MB gdi={}({:+}) user={}({:+}) kids={}{}\n",
+                    p.pid,
+                    p.process_name,
+                    p.cpu_percent,
+                    p.working_set_kb / 1024,
+                    p.gdi_handles,
+                    p.gdi_baseline_delta,
+                    p.user_handles,
+                    p.user_baseline_delta,
+                    p.child_pid_count,
+                    p.hang_classification
+                        .as_deref()
+                        .map(|h| format!(" HANG={h}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if !ws.visual_anomalies.is_empty() {
+        s.push_str("VISUAL_ANOMALIES:\n");
+        for a in &ws.visual_anomalies {
+            s.push_str(&format!(
+                "  ! [{}] pid={} 0x{:X} ({},{} {}x{}) {}\n",
+                a.kind, a.pid, a.hwnd, a.rect.x, a.rect.y, a.rect.width, a.rect.height, a.details
+            ));
+        }
+    }
     for warn in &ws.diagnostics.warnings {
+        // Avoid duplicating alerts already surfaced in CAUSAL_DELTAS / VISUAL_ANOMALIES.
+        if ws.causal_summary.iter().any(|c| c == warn) {
+            continue;
+        }
         s.push_str(&format!("  ! {warn}\n"));
     }
     for (idx, entry) in ws.windows.iter().enumerate() {
         let w = &entry.window;
+        if !entry.changed && entry.ax_text.is_empty() {
+            s.push_str(&format!(
+                "[UNCHANGED {}] {}0x{:X} pid={} [{}] \"{}\" ({},{} {}x{}) backend={}\n",
+                idx + 1,
+                if w.is_foreground { "*FG* " } else { "" },
+                w.hwnd,
+                w.pid,
+                w.process_name,
+                w.title,
+                w.rect.x,
+                w.rect.y,
+                w.rect.width,
+                w.rect.height,
+                entry.introspect_backend
+            ));
+            continue;
+        }
         s.push_str(&format!(
             "\n--- [{}] {}0x{:X} pid={} [{}] \"{}\" ({},{} {}x{}) backend={} changed={} ---\n",
             idx + 1,
@@ -447,6 +519,38 @@ pub fn format_workspace_text(ws: &WorkspaceObserveResult) -> String {
         s.push_str(&entry.ax_text);
     }
     s
+}
+
+fn format_flight_dump_mcp(dump: &FlightRecorderDump) -> Value {
+    let mut text = format!(
+        "FLIGHT_RECORDER running={} buffered={}/{} captured={} dropped={} span={}ms\n",
+        dump.status.running,
+        dump.status.buffered_frames,
+        dump.status.max_frames,
+        dump.status.total_captured,
+        dump.status.dropped_frames,
+        dump.status.span_ms
+    );
+    let t0 = dump.frames.first().map(|f| f.timestamp_ms).unwrap_or(0);
+    for f in &dump.frames {
+        text.push_str(&format!(
+            "  #{} +{}ms trigger={} fg={} events={:?}\n",
+            f.index,
+            f.timestamp_ms.saturating_sub(t0),
+            f.trigger,
+            f.foreground_window,
+            f.recent_events
+        ));
+    }
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some(sheet) = &dump.contact_sheet {
+        content.push(json!({
+            "type": "image",
+            "data": sheet.base64,
+            "mimeType": sheet.mime_type
+        }));
+    }
+    json!({ "content": content })
 }
 
 fn format_workspace_mcp(ws: &WorkspaceObserveResult) -> Value {
@@ -725,7 +829,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "observe_workspace",
-            "description": "Multi-process / multi-window causal workspace observer: introspects ALL authorized or matching windows across separate OS processes simultaneously into ONE unified `@e1..@eN` reference namespace, computes cross-process causal deltas since the last workspace snapshot, detects tooltips (`tooltips_class32`), popup menus (`#32768`), and dropdowns (`ComboLBox`), and optionally packs a labeled Set-of-Marks multi-window contact sheet.",
+            "description": "Multi-process / multi-window causal workspace observer: introspects ALL authorized or matching windows across separate OS processes simultaneously into ONE unified `@e1..@eN` reference namespace (including descendant WebView2/analyzer child PIDs, sibling Z-order occlusion culling, and Office MsoCommandBar/NetUIHWND island splicing), computes cross-process causal deltas, fuses ~3us OS process forensics (GDI/USER handle leaks, CPU% spin-hang vs 0%-CPU wait-deadlock, NTSTATUS crash exit codes), and optionally runs visual-vs-geometry anomaly checks (blank renderers + orphaned overlays) and packs a Set-of-Marks contact sheet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -735,13 +839,16 @@ fn tool_definitions() -> Value {
                     "authorized_only": { "type": "boolean", "default": true },
                     "ax_format": { "type": "string", "enum": ["compact", "diff", "digest"], "default": "compact" },
                     "include_contact_sheet": { "type": "boolean", "default": false },
+                    "include_visual_audit": { "type": "boolean", "default": false },
+                    "include_forensics": { "type": "boolean", "default": true },
+                    "compact_unchanged": { "type": "boolean", "default": true },
                     "max_width": { "type": "integer", "default": 1440 }
                 }
             }
         },
         {
             "name": "step_workspace",
-            "description": "Execute 1..N actions (click, hover, staged_drag, scroll_until_visible, set_slider, type_text, press_key, etc.), wait for event-driven desktop settlement, and immediately observe ALL tracked processes, returning exact cross-application causal deltas and unified `@e1..@eN` refs in one round-trip.",
+            "description": "Execute 1..N actions (click, hover, staged_drag, scroll_until_visible, set_slider, type_text, press_key, etc.), wait for event-driven desktop settlement, and immediately observe ALL tracked processes, returning exact cross-application causal deltas, OS process forensics, and unified `@e1..@eN` refs in one round-trip.",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],
@@ -749,6 +856,21 @@ fn tool_definitions() -> Value {
                     "actions": { "type": "array", "items": { "type": "object" } },
                     "settle": { "type": "object" },
                     "workspace": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "flight_recorder",
+            "description": "Retroactive pre-failure Flight Recorder ring buffer in the warm daemon: start/stop dirty-rect-gated rolling capture (zero idle overhead), check status, or dump the last N frames as a timestamped replay contact sheet + event timeline after a non-deterministic crash, hang, or visual tear.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "stop", "status", "dump"] },
+                    "max_frames": { "type": "integer", "default": 24 },
+                    "interval_ms": { "type": "integer", "default": 120 },
+                    "last_n": { "type": "integer", "default": 12 },
+                    "max_width": { "type": "integer", "default": 1440 }
                 }
             }
         },

@@ -17,10 +17,10 @@ use cubit::mystery_lab::run_mystery_worker;
 use cubit::script::ScriptRequest;
 use cubit::test_target::run_standalone_test_target;
 use cubit::types::{
-    Action, ActionTarget, AxFormat, BurstCaptureOptions, GuardrailsConfig, ImageFormat,
-    IntrospectMode, MouseButton, ObserveOptions, ObserveTarget, OverlayMode, Rect, SettleOptions,
-    StepRequest, WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest,
-    WorkspaceStepResult,
+    Action, ActionTarget, AxFormat, BurstCaptureOptions, FlightRecorderDump, GuardrailsConfig,
+    ImageFormat, IntrospectMode, MouseButton, ObserveOptions, ObserveTarget, OverlayMode, Rect,
+    SettleOptions, StepRequest, WorkspaceObserveOptions, WorkspaceObserveResult,
+    WorkspaceStepRequest, WorkspaceStepResult,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -122,6 +122,9 @@ enum Command {
         /// Use diff AX format instead of full compact tree
         #[arg(short, long)]
         diff: bool,
+        /// Run visual-vs-geometry anomaly audit (blank surfaces + orphaned overlays)
+        #[arg(long)]
+        visual_audit: bool,
         /// Print raw JSON instead of concise agent summary
         #[arg(long)]
         json: bool,
@@ -146,11 +149,34 @@ enum Command {
         /// Render a multi-window Set-of-Marks contact sheet image
         #[arg(long)]
         contact_sheet: bool,
+        /// Run visual-vs-geometry anomaly audit (blank surfaces + orphaned overlays)
+        #[arg(long)]
+        visual_audit: bool,
+        /// Skip OS process forensics telemetry
+        #[arg(long)]
+        no_forensics: bool,
         /// Output path for contact sheet JPEG
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Control the daemon's retroactive pre-failure Flight Recorder ring buffer
+    Flight {
+        /// Action: start | stop | status | dump
+        action: String,
+        /// Max rolling frames kept in RAM (for start)
+        #[arg(long, default_value_t = 24)]
+        max_frames: usize,
+        /// Dirty-poll interval in ms (for start)
+        #[arg(long, default_value_t = 120)]
+        interval_ms: u64,
+        /// Number of most recent frames to dump (for dump)
+        #[arg(long, default_value_t = 12)]
+        last_n: usize,
+        /// Output JPEG path for dumped replay contact sheet
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// View or configure safety guardrails on the running daemon
     Guardrails {
@@ -239,8 +265,8 @@ enum Command {
     TestTarget,
     /// Launch a blind, non-deterministic multi-process IDE + Office mystery troubleshooting session
     LaunchMystery {
-        /// Complexity level 1..=4 (default 4)
-        #[arg(long, default_value_t = 4)]
+        /// Complexity level 1..=5 (default 5)
+        #[arg(long, default_value_t = 5)]
         level: u8,
     },
     /// Check public outcome telemetry of a live mystery session (without revealing hidden faults)
@@ -564,6 +590,7 @@ fn main() -> Result<()> {
             json_payload,
             workspace,
             diff,
+            visual_audit,
             json: as_json,
         } => {
             let v: Value = read_json_arg(json_payload)?;
@@ -574,6 +601,7 @@ fn main() -> Result<()> {
                         settle: SettleOptions::default(),
                         workspace: WorkspaceObserveOptions {
                             ax_format: if *diff { AxFormat::Diff } else { AxFormat::Compact },
+                            include_visual_audit: *visual_audit,
                             ..Default::default()
                         },
                     }
@@ -582,6 +610,9 @@ fn main() -> Result<()> {
                 };
                 if *diff {
                     req.workspace.ax_format = AxFormat::Diff;
+                }
+                if *visual_audit {
+                    req.workspace.include_visual_audit = true;
                 }
                 let val = call_daemon_or_local(&cli, "step_workspace", serde_json::to_value(&req)?)?;
                 if *as_json {
@@ -664,6 +695,8 @@ fn main() -> Result<()> {
             diff,
             all,
             contact_sheet,
+            visual_audit,
+            no_forensics,
             out,
             json: as_json,
         } => {
@@ -688,6 +721,8 @@ fn main() -> Result<()> {
                 authorized_only: !*all,
                 ax_format: if *diff { AxFormat::Diff } else { AxFormat::Compact },
                 include_contact_sheet: *contact_sheet || out.is_some(),
+                include_visual_audit: *visual_audit,
+                include_forensics: !*no_forensics,
                 ..Default::default()
             };
             let val = call_daemon_or_local(&cli, "observe_workspace", serde_json::to_value(&opts)?)?;
@@ -709,6 +744,59 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 print!("{}", format_workspace_text(&ws));
+            }
+        }
+        Command::Flight {
+            action,
+            max_frames,
+            interval_ms,
+            last_n,
+            out,
+        } => {
+            let params = json!({
+                "action": action,
+                "max_frames": max_frames,
+                "interval_ms": interval_ms,
+                "last_n": last_n,
+            });
+            let val = call_daemon_or_local(&cli, "flight_recorder", params)?;
+            if action.eq_ignore_ascii_case("dump") {
+                let dump: FlightRecorderDump = serde_json::from_value(val)?;
+                if let Some(out_path) = out {
+                    if let Some(sheet) = &dump.contact_sheet {
+                        let bytes = BASE64.decode(&sheet.base64)?;
+                        fs::write(out_path, &bytes)?;
+                        eprintln!(
+                            "Saved flight recorder replay {} ({}x{}, {:.1} KB)",
+                            out_path.display(),
+                            sheet.width,
+                            sheet.height,
+                            bytes.len() as f64 / 1024.0
+                        );
+                    }
+                }
+                println!(
+                    "FLIGHT_RECORDER running={} buffered={}/{} captured={} dropped={} span={}ms",
+                    dump.status.running,
+                    dump.status.buffered_frames,
+                    dump.status.max_frames,
+                    dump.status.total_captured,
+                    dump.status.dropped_frames,
+                    dump.status.span_ms
+                );
+                let t0 = dump.frames.first().map(|f| f.timestamp_ms).unwrap_or(0);
+                for f in &dump.frames {
+                    println!(
+                        "  #{} +{}ms trigger={} fg={} events={:?}",
+                        f.index,
+                        f.timestamp_ms.saturating_sub(t0),
+                        f.trigger,
+                        f.foreground_window,
+                        f.recent_events
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
         }
         Command::Guardrails {

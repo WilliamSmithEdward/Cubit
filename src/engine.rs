@@ -1,9 +1,12 @@
 use crate::capture::CaptureEngine;
 use crate::capture::encode::{RawFrame, compose_contact_sheet, encode_frame, fast_frame_hash};
+use crate::capture::flight_recorder::FlightRecorder;
+use crate::capture::oracle::{audit_snapshot_surfaces, detect_orphaned_overlays};
 use crate::capture::overlay::{draw_grid_overlay, draw_som_overlay};
 use crate::dpi::{init_dpi_awareness, precise_sleep};
 use crate::input::InputController;
 use crate::introspect::events::EventMonitor;
+use crate::introspect::forensics::ProcessForensicsTracker;
 use crate::introspect::ocr::{find_ocr_text_rect, recognize_frame};
 use crate::introspect::resolve_observe_target;
 use crate::introspect::uia::{
@@ -20,27 +23,32 @@ use crate::introspect::windows::{
 use crate::script::{ScriptRequest, ScriptResult, run_script};
 use crate::types::{
     Action, ActionOutcome, ActionTarget, AxFormat, AxNode, AxTreeSnapshot, BurstCaptureOptions,
-    BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, GuardrailsConfig, ImageFormat,
-    IntrospectMode, MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult,
-    OverlayMode, PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult,
-    TimingBreakdown, WaitCondition, WaitResult, WindowInfo, WorkspaceObserveOptions,
+    BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, FlightRecorderDump,
+    FlightRecorderOptions, FlightRecorderStatus, GuardrailsConfig, ImageFormat, IntrospectMode,
+    MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult, OverlayMode,
+    PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult, TimingBreakdown,
+    VisualAnomaly, WaitCondition, WaitResult, WindowInfo, WorkspaceObserveOptions,
     WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult, WorkspaceWindowEntry,
     elapsed_us, now_unix_ms,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Core high-speed engine coordinating warm DXGI capture, MTA UIA, native WinRT OCR,
-/// live WinEvent hooks, SendInput control, event-driven settlement, and anti-stall diagnostics.
+/// live WinEvent hooks, SendInput control, process forensics, visual oracle, Flight Recorder,
+/// event-driven settlement, and anti-stall diagnostics.
 pub struct CubitEngine {
-    pub capture: CaptureEngine,
+    pub capture: Arc<CaptureEngine>,
     pub win32_fast: Win32FastIntrospector,
     pub uia: UiaClient,
-    pub events: EventMonitor,
+    pub events: Arc<EventMonitor>,
+    pub forensics: Arc<ProcessForensicsTracker>,
+    pub flight_recorder: FlightRecorder,
     pub input: InputController,
     last_ax: Mutex<Option<AxTreeSnapshot>>,
     last_ax_sig: AtomicU64,
@@ -52,18 +60,38 @@ pub struct CubitEngine {
 impl CubitEngine {
     pub fn new() -> Self {
         init_dpi_awareness();
+        let forensics = Arc::new(ProcessForensicsTracker::new());
         Self {
-            capture: CaptureEngine::new(),
+            capture: Arc::new(CaptureEngine::new()),
             win32_fast: Win32FastIntrospector::new(),
             uia: UiaClient::new(),
-            events: EventMonitor::start(),
-            input: InputController::new(),
+            events: Arc::new(EventMonitor::start()),
+            input: InputController::new_with_forensics(Arc::clone(&forensics)),
+            forensics,
+            flight_recorder: FlightRecorder::new(),
             last_ax: Mutex::new(None),
             last_ax_sig: AtomicU64::new(0),
             last_workspace_ax: Mutex::new(HashMap::new()),
             no_op_streak: AtomicU32::new(0),
             self_elevated: is_current_process_elevated(),
         }
+    }
+
+    pub fn flight_recorder_start(&self, opts: FlightRecorderOptions) -> FlightRecorderStatus {
+        self.flight_recorder
+            .start(Arc::clone(&self.capture), Arc::clone(&self.events), opts)
+    }
+
+    pub fn flight_recorder_stop(&self) -> FlightRecorderStatus {
+        self.flight_recorder.stop()
+    }
+
+    pub fn flight_recorder_status(&self) -> FlightRecorderStatus {
+        self.flight_recorder.status()
+    }
+
+    pub fn flight_recorder_dump(&self, last_n: usize, max_width: u32) -> Result<FlightRecorderDump> {
+        self.flight_recorder.dump(last_n, max_width)
     }
 
     pub fn run_script(&self, req: &ScriptRequest) -> Result<ScriptResult> {
@@ -445,9 +473,13 @@ impl CubitEngine {
                                             first_isl = false;
                                             snap.total_visited += isl_snap.total_visited;
                                             snap.truncated |= isl_snap.truncated;
+                                            let already_has_root = snap.nodes.iter().any(|x| x.hwnd == isl_hwnd);
                                             for mut n in isl_snap.nodes {
                                                 if n.ref_id.is_some() {
                                                     next_ref += 1;
+                                                }
+                                                if n.depth == 0 && already_has_root && n.hwnd == isl_hwnd {
+                                                    continue;
                                                 }
                                                 n.depth = n.depth.saturating_add(1);
                                                 snap.nodes.push(n);
@@ -1975,6 +2007,15 @@ impl CubitEngine {
         let (settled, observed_change, first_change_us, settle_us) =
             self.wait_until_settled(settle_region, pre_event_seq, &req.settle);
 
+        if self.flight_recorder.is_running() {
+            let label = actions
+                .first()
+                .map(|a| format!("step:{}", a.action))
+                .unwrap_or_else(|| "step".into());
+            self.flight_recorder
+                .record_bookmark_if_running(&self.capture, &self.events, &label);
+        }
+
         let mut observation = self.observe(&req.observe)?;
         observation.timing.actions_us = actions_us;
         observation.timing.first_change_us = first_change_us;
@@ -2054,6 +2095,16 @@ impl CubitEngine {
             || !opts.process_names.is_empty()
             || !opts.title_patterns.is_empty();
         let has_guardrails = self.input.has_explicit_guardrails();
+        let gcfg = self.input.get_guardrails();
+        let expanded_filter_pids: HashSet<u32> = if !opts.pids.is_empty() {
+            if gcfg.include_child_processes {
+                self.forensics.expand_descendant_pids(&opts.pids)
+            } else {
+                opts.pids.iter().copied().collect()
+            }
+        } else {
+            HashSet::new()
+        };
 
         let pnames_lower: Vec<String> = opts
             .process_names
@@ -2066,6 +2117,7 @@ impl CubitEngine {
             .map(|s| s.to_ascii_lowercase())
             .collect();
 
+        let vd_rect = crate::dpi::virtual_desktop_rect();
         let mut matched_wins: Vec<WindowInfo> = Vec::new();
         for w in all_wins {
             // Skip transient system popup windows (`#32768`, `ComboLBox`, `tooltips_class32`);
@@ -2073,8 +2125,16 @@ impl CubitEngine {
             if crate::introspect::windows::is_transient_popup_window_hwnd(w.hwnd) {
                 continue;
             }
+            // Skip intentionally offscreen-parked ghost palettes (e.g. VBE Locals/Watches parked at -20000,-20000).
+            if !opts.include_offscreen
+                && !w.is_minimized
+                && !w.rect.is_empty()
+                && w.rect.intersect(vd_rect).is_none()
+            {
+                continue;
+            }
             if has_explicit_filter {
-                let pid_m = opts.pids.contains(&w.pid);
+                let pid_m = expanded_filter_pids.contains(&w.pid);
                 let pn_m = !pnames_lower.is_empty()
                     && pnames_lower
                         .iter()
@@ -2138,8 +2198,10 @@ impl CubitEngine {
 
         let mut new_windows = Vec::new();
         let mut entries = Vec::with_capacity(matched_wins.len());
-        let mut contact_tiles: Vec<(RawFrame, String)> = Vec::new();
+        let mut blocked_pids: HashSet<u32> = HashSet::new();
+        let mut visual_targets: Vec<(WindowInfo, AxTreeSnapshot, bool)> = Vec::new();
         let mut any_changed = !closed_windows.is_empty();
+        let need_visual = opts.include_contact_sheet || opts.include_visual_audit;
 
         for w in matched_wins {
             if w.is_hung {
@@ -2190,19 +2252,24 @@ impl CubitEngine {
                                 if let Ok(isl_snap) = self.uia.snapshot(
                                     UiaQueryOptions {
                                         root_hwnd: isl_hwnd,
-                                        max_depth: 8,
+                                        max_depth: 12,
                                         max_nodes: rem,
-                                        budget_ms: 50,
+                                        budget_ms: 85,
                                         include_offscreen: opts.include_offscreen,
                                         start_ref_index: next_ref,
                                         merge_generation: !first_uia,
                                     },
-                                    250,
+                                    300,
                                 ) {
                                     first_uia = false;
+                                    let already_has_root =
+                                        snap.nodes.iter().any(|x| x.hwnd == isl_hwnd);
                                     for mut n in isl_snap.nodes {
                                         if n.ref_id.is_some() {
                                             next_ref += 1;
+                                        }
+                                        if n.depth == 0 && already_has_root && n.hwnd == isl_hwnd {
+                                            continue;
                                         }
                                         n.depth = n.depth.saturating_add(1);
                                         snap.nodes.push(n);
@@ -2222,9 +2289,9 @@ impl CubitEngine {
                     if let Ok(snap) = self.uia.snapshot(
                         UiaQueryOptions {
                             root_hwnd: w.hwnd,
-                            max_depth: 8,
+                            max_depth: 12,
                             max_nodes,
-                            budget_ms: 60,
+                            budget_ms: 85,
                             include_offscreen: opts.include_offscreen,
                             start_ref_index: next_ref,
                             merge_generation: !first_uia,
@@ -2241,12 +2308,15 @@ impl CubitEngine {
                 }
             }
 
-            if cur_pump_blocked && !w.is_hung {
-                diagnostics.target_window_hung = true;
-                diagnostics.warnings.push(format!(
-                    "Window 0x{:X} pid={} \"{}\" UI message pump is BLOCKED/UNRESPONSIVE (inspected via zero-message kernel mode)",
-                    w.hwnd, w.pid, w.title
-                ));
+            if cur_pump_blocked {
+                blocked_pids.insert(w.pid);
+                if !w.is_hung {
+                    diagnostics.target_window_hung = true;
+                    diagnostics.warnings.push(format!(
+                        "Window 0x{:X} pid={} \"{}\" UI message pump is BLOCKED/UNRESPONSIVE (inspected via zero-message kernel mode)",
+                        w.hwnd, w.pid, w.title
+                    ));
+                }
             }
 
             let (snap, backend) = snap_opt.unwrap_or_else(|| {
@@ -2269,6 +2339,16 @@ impl CubitEngine {
                     },
                 )
             });
+
+            // Surface sibling Z-order overlay culling count when an overlay covers native controls.
+            if let Some(exp) = snap.nodes.first().and_then(|n| n.expand_state.as_deref()) {
+                if let Some(cnt) = exp.strip_prefix("sibling_occluded:") {
+                    causal_summary.push(format!(
+                        "[OVERLAY_OCCLUSION] PID {} 0x{:X} \"{}\": {} lower-Z native child control(s) culled underneath sibling overlay",
+                        w.pid, w.hwnd, w.title, cnt
+                    ));
+                }
+            }
 
             let prev_entry = prev_map.get(&w.hwnd);
             let is_new = prev_entry.is_none();
@@ -2329,37 +2409,25 @@ impl CubitEngine {
             }
             any_changed |= win_changed;
 
-            let ax_text = match opts.ax_format {
-                AxFormat::Diff => match prev_entry {
-                    Some((_, prev_snap)) => format_ax_diff(prev_snap, &snap),
-                    None => format_ax_compact(&snap),
-                },
-                AxFormat::Digest => {
-                    format_eval_digest(prev_entry.map(|(_, ps)| ps), &snap)
+            // Compress unchanged windows in diff/digest mode to minimize LLM context tokens & loop time!
+            let ax_text = if opts.compact_unchanged
+                && !win_changed
+                && matches!(opts.ax_format, AxFormat::Diff | AxFormat::Digest)
+            {
+                String::new()
+            } else {
+                match opts.ax_format {
+                    AxFormat::Diff => match prev_entry {
+                        Some((_, prev_snap)) => format_ax_diff(prev_snap, &snap),
+                        None => format_ax_compact(&snap),
+                    },
+                    AxFormat::Digest => format_eval_digest(prev_entry.map(|(_, ps)| ps), &snap),
+                    AxFormat::Compact | AxFormat::Json => format_ax_compact(&snap),
                 }
-                AxFormat::Compact | AxFormat::Json => format_ax_compact(&snap),
             };
 
-            if opts.include_contact_sheet && !w.is_minimized && !w.rect.is_empty() {
-                // Never call PrintWindow (WM_PRINT) on an unresponsive/deadlocked HWND; use DWM desktop capture!
-                let frame_res = if !cur_pump_blocked {
-                    self.capture
-                        .capture_window_occluded(w.hwnd, w.rect)
-                        .or_else(|_| self.capture.capture_rect(w.rect))
-                } else {
-                    self.capture.capture_rect(w.rect)
-                };
-                if let Ok(mut frame) = frame_res {
-                    draw_som_overlay(
-                        &mut frame.bgra,
-                        frame.width,
-                        frame.height,
-                        frame.rect,
-                        &snap.nodes,
-                    );
-                    let label = format!("PID {} 0x{:X} {}", w.pid, w.hwnd, w.title);
-                    contact_tiles.push((frame, label));
-                }
+            if need_visual && !w.is_minimized && !w.rect.is_empty() {
+                visual_targets.push((w.clone(), snap.clone(), cur_pump_blocked));
             }
 
             next_map.insert(w.hwnd, (w.clone(), snap));
@@ -2376,6 +2444,123 @@ impl CubitEngine {
         *prev_map = next_map;
         drop(prev_map);
 
+        let cursor = get_cursor_state();
+        if let Some(clip) = cursor.clip_rect {
+            diagnostics.warnings.push(format!(
+                "OS cursor is confined by ClipCursor to ({},{} {}x{})",
+                clip.x, clip.y, clip.width, clip.height
+            ));
+        }
+
+        // Run ~3us OS Process Forensics across all active workspace PIDs + child processes (and catch crashes!).
+        let mut active_pid_list: Vec<u32> = unique_pids.iter().copied().collect();
+        if gcfg.include_child_processes && !active_pid_list.is_empty() {
+            let expanded = self.forensics.expand_descendant_pids(&active_pid_list);
+            active_pid_list = expanded.into_iter().collect();
+        }
+        let (process_telemetry, forensics_alerts) = if opts.include_forensics {
+            self.forensics.sample_pids(&active_pid_list, &blocked_pids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for alert in forensics_alerts {
+            causal_summary.push(alert.clone());
+            diagnostics.warnings.push(alert);
+            any_changed = true;
+        }
+
+        // Parallel visual capture + Visual-vs-Geometry Anomaly Oracle (blank surfaces + orphaned overlays).
+        let mut visual_anomalies: Vec<VisualAnomaly> = Vec::new();
+        if need_visual {
+            let win_slice: Vec<WindowInfo> = entries.iter().map(|e| e.window.clone()).collect();
+            visual_anomalies.extend(detect_orphaned_overlays(&win_slice, &cursor));
+        }
+
+        let mut contact_tiles: Vec<(RawFrame, String)> = Vec::new();
+        if need_visual && !visual_targets.is_empty() {
+            let want_sheet = opts.include_contact_sheet;
+            let want_audit = opts.include_visual_audit || opts.include_contact_sheet;
+            if !want_sheet && want_audit {
+                // Fast 1-frame DXGI audit (~0.8ms total instead of N per-window PrintWindow calls!).
+                let mut union = Rect::default();
+                for (w, _, _) in &visual_targets {
+                    if let Some(vis) = w.rect.intersect(vd_rect) {
+                        union = union.union(vis);
+                    }
+                }
+                if !union.is_empty() {
+                    if let Ok(frame) = self.capture.capture_rect(union) {
+                        for (w, snap, _) in &visual_targets {
+                            visual_anomalies.extend(audit_snapshot_surfaces(&frame, w, snap));
+                        }
+                    }
+                }
+            } else {
+                let cap_results: Vec<(Option<(RawFrame, String)>, Vec<VisualAnomaly>)> =
+                    thread::scope(|s| {
+                        let handles: Vec<_> = visual_targets
+                            .iter()
+                            .map(|(w, snap, cur_pump_blocked)| {
+                                s.spawn(move || {
+                                    // Never call PrintWindow (WM_PRINT) on an unresponsive/deadlocked HWND; use DWM capture!
+                                    let frame_res = if !*cur_pump_blocked {
+                                        self.capture
+                                            .capture_window_occluded(w.hwnd, w.rect)
+                                            .or_else(|_| self.capture.capture_rect(w.rect))
+                                    } else {
+                                        self.capture.capture_rect(w.rect)
+                                    };
+                                    let Ok(mut frame) = frame_res else {
+                                        return (None, Vec::new());
+                                    };
+                                    // Run blank-surface pixel uniformity check BEFORE drawing SoM boxes!
+                                    let anoms = if want_audit {
+                                        audit_snapshot_surfaces(&frame, w, snap)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let tile = if want_sheet {
+                                        draw_som_overlay(
+                                            &mut frame.bgra,
+                                            frame.width,
+                                            frame.height,
+                                            frame.rect,
+                                            &snap.nodes,
+                                        );
+                                        let label =
+                                            format!("PID {} 0x{:X} {}", w.pid, w.hwnd, w.title);
+                                        Some((frame, label))
+                                    } else {
+                                        None
+                                    };
+                                    (tile, anoms)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or((None, Vec::new())))
+                            .collect()
+                    });
+                for (tile_opt, anoms) in cap_results {
+                    if let Some(t) = tile_opt {
+                        contact_tiles.push(t);
+                    }
+                    visual_anomalies.extend(anoms);
+                }
+            }
+        }
+
+        for anom in &visual_anomalies {
+            let line = format!(
+                "[VISUAL_ANOMALY:{}] pid={} 0x{:X} {}",
+                anom.kind, anom.pid, anom.hwnd, anom.details
+            );
+            causal_summary.push(line.clone());
+            diagnostics.warnings.push(line);
+            any_changed = true;
+        }
+
         let contact_sheet = if opts.include_contact_sheet && !contact_tiles.is_empty() {
             compose_contact_sheet(&contact_tiles, 0, opts.max_width)
                 .ok()
@@ -2386,13 +2571,6 @@ impl CubitEngine {
             None
         };
 
-        let cursor = get_cursor_state();
-        if let Some(clip) = cursor.clip_rect {
-            diagnostics.warnings.push(format!(
-                "OS cursor is confined by ClipCursor to ({},{} {}x{})",
-                clip.x, clip.y, clip.width, clip.height
-            ));
-        }
         let events = if opts.include_events {
             self.events.drain_recent(40)
         } else {
@@ -2407,6 +2585,8 @@ impl CubitEngine {
             new_windows,
             closed_windows,
             causal_summary,
+            process_telemetry,
+            visual_anomalies,
             windows: entries,
             cursor,
             events,
@@ -2426,6 +2606,15 @@ impl CubitEngine {
         let actions = self.execute_actions(&req.actions);
         let (settled, observed_change, _, _) =
             self.wait_until_settled(None, pre_event_seq, &req.settle);
+
+        if self.flight_recorder.is_running() {
+            let label = actions
+                .first()
+                .map(|a| format!("ws_step:{}", a.action))
+                .unwrap_or_else(|| "ws_step".into());
+            self.flight_recorder
+                .record_bookmark_if_running(&self.capture, &self.events, &label);
+        }
 
         let mut observation = self.observe_workspace(&req.workspace)?;
         let workspace_changed = observed_change || observation.any_changed;

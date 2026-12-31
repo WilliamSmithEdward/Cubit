@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    GetSysColorBrush, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
+    GetSysColorBrush, HBRUSH, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
@@ -52,6 +52,7 @@ const TIMER_MYS_CHAOS: usize = 402;
 const TIMER_MYS_ANALYZE: usize = 403;
 const TIMER_MYS_TOOLTIP_HIDE: usize = 404;
 const TIMER_MYS_CLOBBER: usize = 405;
+const TIMER_MYS_GDI_LEAK: usize = 406;
 const WM_MYS_SPAWN_MODAL: u32 = WM_USER + 410;
 
 const CBS_DROPDOWNLIST_STYLE: u32 = 0x0003;
@@ -257,6 +258,9 @@ pub struct MysteryBusState {
     pub word_symbol_lock_held: bool,
     pub word_auto_clobber_prefs: bool,
     pub word_clobber_count: u32,
+    pub renderer_blank_surface: bool,
+    pub renderer_gdi_leaking: bool,
+    pub renderer_orphan_overlay: bool,
     pub last_test_summary: String,
 }
 
@@ -410,7 +414,7 @@ pub struct MysteryPublicStatus {
 /// Spawns a detached, genuinely non-deterministic multi-process IDE + Office mystery session
 /// using live OS/hardware entropy (ZERO fixed seeds, ZERO clue banners, ZERO built-in solver!).
 pub fn launch_mystery_session(level: u8) -> Result<MysteryLaunchInfo> {
-    let level = level.clamp(1, 4);
+    let level = level.clamp(1, 5);
     let e1 = os_entropy_u64();
     let e2 = os_entropy_u64().rotate_left(29) ^ now_unix_ms();
     let e3 = os_entropy_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -469,6 +473,9 @@ pub fn launch_mystery_session(level: u8) -> Result<MysteryLaunchInfo> {
     let need_docking = level >= 2;
     let word_symbol_lock_held = level >= 4;
     let word_auto_clobber_prefs = level >= 4;
+    let renderer_blank_surface = level >= 5;
+    let renderer_gdi_leaking = level >= 5;
+    let renderer_orphan_overlay = level >= 5;
 
     // Pre-create the kernel unfreeze event (unsignaled when WordHost holds the Shared Symbol Lock).
     let unfreeze_evt = open_unfreeze_event(&bus_name, !word_symbol_lock_held)?;
@@ -509,11 +516,24 @@ pub fn launch_mystery_session(level: u8) -> Result<MysteryLaunchInfo> {
         word_symbol_lock_held,
         word_auto_clobber_prefs,
         word_clobber_count: 0,
+        renderer_blank_surface,
+        renderer_gdi_leaking,
+        renderer_orphan_overlay,
         last_test_summary: "Tests not run yet".into(),
     };
     shm.write(&init_state);
 
-    let roles: &[&str] = if level >= 4 {
+    let roles: &[&str] = if level >= 5 {
+        &[
+            "mys_host",
+            "mys_vbe",
+            "mys_analyzer",
+            "mys_prefs",
+            "mys_word_host",
+            "mys_renderer",
+            "mys_bystander",
+        ]
+    } else if level >= 4 {
         &[
             "mys_host",
             "mys_vbe",
@@ -681,6 +701,9 @@ struct MysWorkerRt {
     context_pad_hwnd: usize,
     modal_hwnd: usize,
     pending_analyze_rev: u32,
+    blank_surface_hwnd: usize,
+    orphan_overlay_hwnd: usize,
+    leaked_brushes: Vec<isize>,
 }
 
 static MYS_RT: Mutex<Option<MysWorkerRt>> = Mutex::new(None);
@@ -768,6 +791,9 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
             (w!("CubitMysContextClass"), mys_context_proc),
             (w!("CubitMysModalClass"), mys_modal_proc),
             (w!("CubitTooltipPopupClass"), mys_tooltip_proc),
+            (w!("CubitOverlayPaneClass"), mys_overlay_pane_proc),
+            (w!("CubitBlankSurfaceClass"), mys_blank_surface_proc),
+            (w!("CubitMysOrphanOverlayClass"), mys_orphan_overlay_proc),
         ];
         for (cn, pfn) in classes {
             let _ = RegisterClassW(&WNDCLASSW {
@@ -789,6 +815,7 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
             "mys_analyzer" => ("Xlide Analyzer Service", 30 + jitter_x, 315 + jitter_y, 455, 215),
             "mys_word_host" => ("Spec.docm - WordHost", 52 + jitter_x, 485 + jitter_y, 455, 235),
             "mys_prefs" => ("Xlide Object Browser & Preferences", 520 + jitter_x, 525 + jitter_y, 665, 250),
+            "mys_renderer" => ("Xlide WebView2 Renderer Host", 1195 + jitter_x, 265 + jitter_y, 470, 355),
             "mys_bystander" => ("Personal Banking - DO NOT TOUCH", 1205, 45, 300, 200),
             _ => return Err(anyhow!("Unknown mystery role '{role}'")),
         };
@@ -850,6 +877,9 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
             context_pad_hwnd: 0,
             modal_hwnd: 0,
             pending_analyze_rev: 0,
+            blank_surface_hwnd: 0,
+            orphan_overlay_hwnd: 0,
+            leaked_brushes: Vec::new(),
         };
 
         match role {
@@ -955,6 +985,39 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
                     2501,
                 );
                 let _ = ShowWindow(HWND(rt.edit_hwnd as *mut c_void), SW_HIDE);
+                let mut tab1_children = vec![rt.edit_hwnd];
+                if init.level >= 5 {
+                    // Dual-surface sibling Z-order occlusion test (like Monaco WebView2 covering native VBE):
+                    // `overlay_pane` is created BEFORE `ghost_btn`, so it is HIGHER in Win32 Z-order!
+                    let overlay_pane = create_mc(
+                        hwnd,
+                        hinst,
+                        w!("CubitOverlayPaneClass"),
+                        "Monaco Overlay Surface (Top Z)",
+                        WS_BORDER.0 | WS_CLIPSIBLINGS.0,
+                        18,
+                        236,
+                        320,
+                        56,
+                        2502,
+                    );
+                    let ghost_btn = create_mc(
+                        hwnd,
+                        hinst,
+                        w!("BUTTON"),
+                        "Legacy VBE Ghost Button (Occluded)",
+                        BS_PUSHBUTTON as u32,
+                        26,
+                        244,
+                        280,
+                        36,
+                        2503,
+                    );
+                    let _ = ShowWindow(HWND(overlay_pane as *mut c_void), SW_HIDE);
+                    let _ = ShowWindow(HWND(ghost_btn as *mut c_void), SW_HIDE);
+                    tab1_children.push(overlay_pane);
+                    tab1_children.push(ghost_btn);
+                }
 
                 // Tab 2: Docking & Right-Click Save/Attributes Pad (initially hidden)
                 rt.dock_header_hwnd = create_mc(
@@ -999,7 +1062,7 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
 
                 rt.tab_pages = [
                     vec![pane_raw],
-                    vec![rt.edit_hwnd],
+                    tab1_children,
                     vec![rt.dock_header_hwnd, rt.context_pad_hwnd, rt.editor_group_hwnd],
                 ];
             }
@@ -1094,6 +1157,48 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
 
                 rt.btn1_hwnd = create_mc(hwnd, hinst, w!("BUTTON"), "Apply Shared Preferences", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 365, 116, 235, 36, 4104);
             }
+            "mys_renderer" => {
+                rt.banner_hwnd = create_mc(hwnd, hinst, w!("STATIC"), "WebView2 / Monaco Surface & GDI Diagnostics", 0, 14, 10, 430, 22, 6001);
+                rt.status_hwnd = create_mc(hwnd, hinst, w!("STATIC"), "Renderer: BLANK_SURFACE | GDI_LEAK=ACTIVE | ORPHAN_OVERLAY=ACTIVE", 0, 14, 34, 435, 22, 6002);
+                rt.btn1_hwnd = create_mc(hwnd, hinst, w!("BUTTON"), "Reload WebView2 Surface", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 14, 62, 205, 32, 6101);
+                rt.btn2_hwnd = create_mc(hwnd, hinst, w!("BUTTON"), "Stop GDI Leak & GC", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 230, 62, 205, 32, 6102);
+                rt.btn3_hwnd = create_mc(hwnd, hinst, w!("BUTTON"), "Dismiss Orphan Overlay", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 14, 102, 205, 32, 6103);
+                let _ = create_mc(hwnd, hinst, w!("BUTTON"), "Simulate Crash (0xC0000005)", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, 230, 102, 205, 32, 6104);
+                rt.blank_surface_hwnd = create_mc(
+                    hwnd,
+                    hinst,
+                    w!("CubitBlankSurfaceClass"),
+                    "WebView2Viewport",
+                    WS_BORDER.0,
+                    14,
+                    146,
+                    420,
+                    155,
+                    6201,
+                );
+                if init.renderer_orphan_overlay {
+                    let ot = wide("Orphaned Drag Compass");
+                    if let Ok(oh) = CreateWindowExW(
+                        WS_EX_TOPMOST,
+                        w!("CubitMysOrphanOverlayClass"),
+                        PCWSTR(ot.as_ptr()),
+                        WS_POPUP | WS_BORDER | WS_VISIBLE,
+                        1240,
+                        635,
+                        195,
+                        65,
+                        hwnd,
+                        None,
+                        hinst,
+                        None,
+                    ) {
+                        disable_dwm(oh);
+                        let _ = ShowWindow(oh, SW_SHOWNOACTIVATE);
+                        let _ = UpdateWindow(oh);
+                        rt.orphan_overlay_hwnd = oh.0 as usize;
+                    }
+                }
+            }
             "mys_bystander" => {
                 let _ = create_mc(hwnd, hinst, w!("BUTTON"), "Approve Wire Transfer", BS_PUSHBUTTON as u32, 24, 52, 230, 42, 9999);
             }
@@ -1119,6 +1224,8 @@ pub fn run_mystery_worker(bus_name: &str, role: &str) -> Result<()> {
         } else if role == "mys_word_host" {
             let next_clobber = 1200 + (os_entropy_u64() % 1300) as u32;
             let _ = SetTimer(hwnd, TIMER_MYS_CLOBBER, next_clobber, None);
+        } else if role == "mys_renderer" {
+            let _ = SetTimer(hwnd, TIMER_MYS_GDI_LEAK, 180, None);
         }
 
         let self_pid = std::process::id();
@@ -1283,6 +1390,100 @@ unsafe fn spawn_mys_modal(owner: HWND) -> usize {
         let _ = SetTimer(mh, TIMER_MYS_KILL, 60_000, None);
     }
     mh.0 as usize
+}
+
+unsafe extern "system" fn mys_overlay_pane_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let br = CreateSolidBrush(COLORREF(0x002B241E));
+                FillRect(hdc, &rc, br);
+                let _ = DeleteObject(br);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe extern "system" fn mys_blank_surface_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let is_blank = with_mys(|rt| rt.shm.read().renderer_blank_surface).unwrap_or(true);
+                if is_blank {
+                    // Solid uniform white surface simulating a dead/blank WebView2 compositor!
+                    let br = CreateSolidBrush(COLORREF(0x00FFFFFF));
+                    FillRect(hdc, &rc, br);
+                    let _ = DeleteObject(br);
+                } else {
+                    // Healthy multi-band Monaco editor surface!
+                    let bg = CreateSolidBrush(COLORREF(0x001E1E1E));
+                    FillRect(hdc, &rc, bg);
+                    let _ = DeleteObject(bg);
+                    let accent1 = CreateSolidBrush(COLORREF(0x00D4883C));
+                    let accent2 = CreateSolidBrush(COLORREF(0x006A9955));
+                    for row in 0..8 {
+                        let band = RECT {
+                            left: rc.left + 12 + (row % 3) * 18,
+                            top: rc.top + 12 + row * 16,
+                            right: (rc.right - 24 - (row % 4) * 35).max(rc.left + 40),
+                            bottom: rc.top + 22 + row * 16,
+                        };
+                        FillRect(hdc, &band, if row % 2 == 0 { accent1 } else { accent2 });
+                    }
+                    let _ = DeleteObject(accent1);
+                    let _ = DeleteObject(accent2);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe extern "system" fn mys_orphan_overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let br = CreateSolidBrush(COLORREF(0x001C52B8));
+                FillRect(hdc, &rc, br);
+                let _ = DeleteObject(br);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
 }
 
 unsafe extern "system" fn mys_tooltip_proc(
@@ -1748,6 +1949,19 @@ unsafe extern "system" fn mys_main_proc(
                             }
                         }
                     }
+                } else if tid == TIMER_MYS_GDI_LEAK {
+                    // Safely leak up to 85 GDI brushes so Cubit's ProcessForensicsTracker catches [GDI_HANDLE_LEAK] live!
+                    with_mys(|rt| {
+                        let st = rt.shm.read();
+                        if st.renderer_gdi_leaking && !st.shutdown && rt.leaked_brushes.len() < 85 {
+                            for k in 0..10 {
+                                let br = CreateSolidBrush(COLORREF(0x00102030 + (k as u32) * 7));
+                                if !br.0.is_null() {
+                                    rt.leaked_brushes.push(br.0 as isize);
+                                }
+                            }
+                        }
+                    });
                 } else if tid == TIMER_MYS_CLOBBER {
                     let next_ms = 1200 + (os_entropy_u64() % 1400) as u32;
                     let _ = SetTimer(hwnd, TIMER_MYS_CLOBBER, next_ms, None);
@@ -1901,6 +2115,22 @@ unsafe extern "system" fn mys_main_proc(
                                     &format!("SharedStore Clobbers: {}", st.word_clobber_count),
                                 );
                                 set_enabled_if_changed(b1, st.word_symbol_lock_held);
+                            }
+                            "mys_renderer" => {
+                                let leaked_cnt = with_mys(|rt| rt.leaked_brushes.len()).unwrap_or(0);
+                                set_text_if_changed(
+                                    status_h,
+                                    &format!(
+                                        "Surface={} | GdiLeak={}({}) | OrphanOverlay={}",
+                                        if st.renderer_blank_surface { "BLANK_WHITE" } else { "Healthy" },
+                                        if st.renderer_gdi_leaking { "LEAKING" } else { "Clean" },
+                                        leaked_cnt,
+                                        if st.renderer_orphan_overlay { "STUCK_VISIBLE" } else { "Dismissed" }
+                                    ),
+                                );
+                                set_enabled_if_changed(b1, st.renderer_blank_surface);
+                                set_enabled_if_changed(b2, st.renderer_gdi_leaking || leaked_cnt > 0);
+                                set_enabled_if_changed(b3, st.renderer_orphan_overlay);
                             }
                             "mys_prefs" => {
                                 let info = format!(
@@ -2095,6 +2325,12 @@ unsafe extern "system" fn mys_main_proc(
                                         st.last_test_summary = "Blocked: Analyzer Service UI thread is DEADLOCKED by WordHost Shared Symbol Lock".into();
                                     } else if st.word_auto_clobber_prefs {
                                         st.last_test_summary = "Unstable Shared Store: Spec.docm - WordHost has Auto-Clobber active".into();
+                                    } else if st.renderer_blank_surface {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer surface is blank/unpainted (reload in Renderer Host)".into();
+                                    } else if st.renderer_gdi_leaking {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer is leaking GDI handles (Stop GDI Leak & GC)".into();
+                                    } else if st.renderer_orphan_overlay {
+                                        st.last_test_summary = "Blocked: Orphaned topmost Drag Compass overlay is stuck visible".into();
                                     } else if st.host_formula_editing {
                                         st.last_test_summary = "Cannot Reset Debugger while OfficeHost is in Formula Edit mode".into();
                                     } else {
@@ -2112,6 +2348,12 @@ unsafe extern "system" fn mys_main_proc(
                                         st.last_test_summary = "Blocked: Analyzer Service UI thread is DEADLOCKED by WordHost Shared Symbol Lock".into();
                                     } else if st.word_auto_clobber_prefs {
                                         st.last_test_summary = "Unstable Shared Store: Spec.docm - WordHost has Auto-Clobber active".into();
+                                    } else if st.renderer_blank_surface {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer surface is blank/unpainted (reload in Renderer Host)".into();
+                                    } else if st.renderer_gdi_leaking {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer is leaking GDI handles (Stop GDI Leak & GC)".into();
+                                    } else if st.renderer_orphan_overlay {
+                                        st.last_test_summary = "Blocked: Orphaned topmost Drag Compass overlay is stuck visible".into();
                                     } else if st.host_formula_editing {
                                         st.last_test_summary = "Compile rejected: OfficeHost in Formula Edit mode".into();
                                     } else if st.vbe_in_break_mode {
@@ -2145,6 +2387,12 @@ unsafe extern "system" fn mys_main_proc(
                                         st.last_test_summary = "Blocked: Analyzer Service UI thread is DEADLOCKED by WordHost Shared Symbol Lock".into();
                                     } else if st.word_auto_clobber_prefs {
                                         st.last_test_summary = "Unstable Shared Store: Spec.docm - WordHost has Auto-Clobber active".into();
+                                    } else if st.renderer_blank_surface {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer surface is blank/unpainted (reload in Renderer Host)".into();
+                                    } else if st.renderer_gdi_leaking {
+                                        st.last_test_summary = "Blocked: WebView2 Renderer is leaking GDI handles (Stop GDI Leak & GC)".into();
+                                    } else if st.renderer_orphan_overlay {
+                                        st.last_test_summary = "Blocked: Orphaned topmost Drag Compass overlay is stuck visible".into();
                                     } else if st.host_formula_editing {
                                         st.last_test_summary = "Blocked: OfficeHost has uncommitted formula edit".into();
                                     } else if st.host_macros_blocked {
@@ -2294,6 +2542,55 @@ unsafe extern "system" fn mys_main_proc(
                                 });
                             });
                         }
+                        // Renderer: Reload WebView2 Surface (fixes blank white compositor anomaly)
+                        6101 => {
+                            let surf = with_mys(|rt| {
+                                rt.shm.mutate(|st| {
+                                    st.renderer_blank_surface = false;
+                                    st.last_test_summary = "WebView2 Renderer surface reloaded (healthy)".into();
+                                });
+                                rt.blank_surface_hwnd
+                            })
+                            .unwrap_or(0);
+                            if surf != 0 {
+                                let _ = InvalidateRect(HWND(surf as *mut c_void), None, true);
+                                let _ = UpdateWindow(HWND(surf as *mut c_void));
+                            }
+                        }
+                        // Renderer: Stop GDI Leak & GC (frees all leaked HBRUSH handles cleanly)
+                        6102 => {
+                            let brushes: Vec<isize> = with_mys(|rt| {
+                                rt.shm.mutate(|st| {
+                                    st.renderer_gdi_leaking = false;
+                                    st.last_test_summary = "Renderer GDI handle leak stopped and reclaimed".into();
+                                });
+                                std::mem::take(&mut rt.leaked_brushes)
+                            })
+                            .unwrap_or_default();
+                            for raw_br in brushes {
+                                let _ = DeleteObject(HBRUSH(raw_br as *mut c_void));
+                            }
+                        }
+                        // Renderer: Dismiss Orphan Overlay
+                        6103 => {
+                            let oh = with_mys(|rt| {
+                                rt.shm.mutate(|st| {
+                                    st.renderer_orphan_overlay = false;
+                                    st.last_test_summary = "Orphaned topmost drag compass dismissed".into();
+                                });
+                                let h = rt.orphan_overlay_hwnd;
+                                rt.orphan_overlay_hwnd = 0;
+                                h
+                            })
+                            .unwrap_or(0);
+                            if oh != 0 {
+                                let _ = DestroyWindow(HWND(oh as *mut c_void));
+                            }
+                        }
+                        // Renderer: Simulate Crash (0xC0000005 STATUS_ACCESS_VIOLATION exit code for forensics test)
+                        6104 => {
+                            std::process::exit(0xC000_0005u32 as i32);
+                        }
                         _ => {}
                     }
                 }
@@ -2304,16 +2601,22 @@ unsafe extern "system" fn mys_main_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let (cp, tt, mo) = with_mys(|rt| {
+                let (cp, tt, mo, oh, brushes) = with_mys(|rt| {
                     let c = rt.compass_hwnd;
                     let t = rt.tooltip_popup_hwnd;
                     let m = rt.modal_hwnd;
+                    let o = rt.orphan_overlay_hwnd;
+                    let brs = std::mem::take(&mut rt.leaked_brushes);
                     rt.compass_hwnd = 0;
                     rt.tooltip_popup_hwnd = 0;
                     rt.modal_hwnd = 0;
-                    (c, t, m)
+                    rt.orphan_overlay_hwnd = 0;
+                    (c, t, m, o, brs)
                 })
-                .unwrap_or((0, 0, 0));
+                .unwrap_or((0, 0, 0, 0, Vec::new()));
+                for raw_br in brushes {
+                    let _ = DeleteObject(HBRUSH(raw_br as *mut c_void));
+                }
                 if cp != 0 {
                     let _ = DestroyWindow(HWND(cp as *mut c_void));
                 }
@@ -2322,6 +2625,9 @@ unsafe extern "system" fn mys_main_proc(
                 }
                 if mo != 0 {
                     let _ = DestroyWindow(HWND(mo as *mut c_void));
+                }
+                if oh != 0 {
+                    let _ = DestroyWindow(HWND(oh as *mut c_void));
                 }
                 PostQuitMessage(0);
                 LRESULT(0)

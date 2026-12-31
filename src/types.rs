@@ -1029,6 +1029,15 @@ pub struct WorkspaceObserveOptions {
     /// Capture each workspace window and pack into a single multi-process visual contact sheet.
     #[serde(default)]
     pub include_contact_sheet: bool,
+    /// Run lightweight visual-vs-geometry anomaly checks (blank/dead renderers + orphaned overlays).
+    #[serde(default)]
+    pub include_visual_audit: bool,
+    /// Include ~3us OS process forensics (GDI/USER handle leaks, CPU% spin-hang vs deadlock, crash exit codes).
+    #[serde(default = "default_true")]
+    pub include_forensics: bool,
+    /// Omit verbose `(no AX tree changes)` bodies for unchanged windows in `diff`/`digest` mode to cut LLM tokens.
+    #[serde(default = "default_true")]
+    pub compact_unchanged: bool,
     #[serde(default = "default_max_width")]
     pub max_width: u32,
     #[serde(default = "default_true")]
@@ -1047,10 +1056,113 @@ impl Default for WorkspaceObserveOptions {
             max_nodes_per_window: 180,
             include_offscreen: false,
             include_contact_sheet: false,
+            include_visual_audit: false,
+            include_forensics: true,
+            compact_unchanged: true,
             max_width: 1440,
             include_events: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessTelemetry {
+    pub pid: u32,
+    pub process_name: String,
+    pub alive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    pub status: String,
+    pub cpu_percent: f32,
+    pub working_set_kb: u64,
+    pub gdi_handles: u32,
+    pub user_handles: u32,
+    pub gdi_delta: i32,
+    pub user_delta: i32,
+    pub gdi_baseline_delta: i32,
+    pub user_baseline_delta: i32,
+    pub child_pid_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hang_classification: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualAnomaly {
+    pub kind: String,
+    pub severity: String,
+    pub hwnd: u64,
+    pub pid: u32,
+    pub rect: Rect,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlightRecorderOptions {
+    #[serde(default = "default_flight_frames")]
+    pub max_frames: usize,
+    #[serde(default = "default_flight_interval_ms")]
+    pub interval_ms: u64,
+    #[serde(default = "default_flight_width")]
+    pub max_width: u32,
+    #[serde(default = "default_flight_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default)]
+    pub region: Option<Rect>,
+}
+
+fn default_flight_frames() -> usize {
+    24
+}
+fn default_flight_interval_ms() -> u64 {
+    120
+}
+fn default_flight_width() -> u32 {
+    800
+}
+fn default_flight_quality() -> u8 {
+    72
+}
+
+impl Default for FlightRecorderOptions {
+    fn default() -> Self {
+        Self {
+            max_frames: default_flight_frames(),
+            interval_ms: default_flight_interval_ms(),
+            max_width: default_flight_width(),
+            jpeg_quality: default_flight_quality(),
+            region: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlightRecorderStatus {
+    pub running: bool,
+    pub buffered_frames: usize,
+    pub max_frames: usize,
+    pub total_captured: u64,
+    pub dropped_frames: u64,
+    pub span_ms: u64,
+    pub interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlightFrameMeta {
+    pub index: u64,
+    pub timestamp_ms: u64,
+    pub frame_seq: u64,
+    pub trigger: String,
+    pub foreground_window: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub recent_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlightRecorderDump {
+    pub status: FlightRecorderStatus,
+    pub frames: Vec<FlightFrameMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact_sheet: Option<EncodedImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1076,6 +1188,10 @@ pub struct WorkspaceObserveResult {
     pub closed_windows: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub causal_summary: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub process_telemetry: Vec<ProcessTelemetry>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub visual_anomalies: Vec<VisualAnomaly>,
     pub windows: Vec<WorkspaceWindowEntry>,
     pub cursor: CursorState,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -1103,7 +1219,7 @@ pub struct WorkspaceStepResult {
     pub observation: WorkspaceObserveResult,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardrailsConfig {
     /// Strict authorization mode: when true, NO mouse, keyboard, or UIA mutation is permitted
     /// unless the live target/foreground window matches `authorized_hwnds`, `authorized_pids`,
@@ -1116,6 +1232,11 @@ pub struct GuardrailsConfig {
     /// Allowlist of authorized process IDs (automatically covers child modals of that process).
     #[serde(default)]
     pub authorized_pids: Vec<u32>,
+    /// When true (default), descendant child processes spawned by an authorized PID (such as
+    /// `msedgewebview2.exe` renderers and `xlide-engine.exe` analyzers under `EXCEL.EXE`) inherit
+    /// authorization automatically.
+    #[serde(default = "default_true")]
+    pub include_child_processes: bool,
     /// Allowlist of authorized window title substrings (case-insensitive).
     #[serde(default)]
     pub authorized_title_patterns: Vec<String>,
@@ -1148,6 +1269,27 @@ pub struct GuardrailsConfig {
     /// Whether the emergency kill switch is currently tripped.
     #[serde(default)]
     pub kill_switch_tripped: bool,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            require_authorization: false,
+            authorized_hwnds: Vec::new(),
+            authorized_pids: Vec::new(),
+            include_child_processes: true,
+            authorized_title_patterns: Vec::new(),
+            allowed_rect: None,
+            allowed_hwnd: None,
+            allowed_pid: None,
+            dry_run: false,
+            restore_cursor: false,
+            abort_on_user_mouse_move: false,
+            user_move_threshold_px: default_takeover_px(),
+            auto_unocclude: false,
+            kill_switch_tripped: false,
+        }
+    }
 }
 
 fn default_takeover_px() -> i32 {

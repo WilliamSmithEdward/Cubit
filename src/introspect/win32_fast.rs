@@ -13,11 +13,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BM_GETCHECK, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_CHECKBOX,
     BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    EnumChildWindows, FindWindowExW, GUITHREADINFO, GWL_ID, GWL_STYLE, GetClassNameW,
-    GetGUIThreadInfo, GetMenuItemCount, GetMenuItemRect, GetMenuState, GetMenuStringW, GetParent,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HMENU, IsWindow,
-    IsWindowVisible, MF_BYPOSITION, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND,
-    WM_GETTEXT, WM_HSCROLL, WM_SETTEXT,
+    EnumChildWindows, FindWindowExW, GUITHREADINFO, GWL_EXSTYLE, GWL_ID, GWL_STYLE,
+    GetClassNameW, GetGUIThreadInfo, GetMenuItemCount, GetMenuItemRect, GetMenuState,
+    GetMenuStringW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HMENU, IsChild, IsWindow, IsWindowVisible, MF_BYPOSITION,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND, WM_GETTEXT, WM_HSCROLL,
+    WM_SETTEXT, WS_EX_TRANSPARENT,
 };
 use windows::core::w;
 
@@ -54,13 +55,16 @@ const TCM_GETCURSEL_MSG: u32 = 0x130B;
 const TCM_GETITEMW_MSG: u32 = 0x133C;
 const TCIF_TEXT_FLAG: u32 = 0x0001;
 
-/// Classes that indicate a GPU/DOM/DirectUI/XAML renderer where child HWNDs do NOT expose the
-/// actual UI controls, so we immediately route to COM UI Automation instead.
+/// Classes that indicate a GPU/DOM/DirectUI/XAML/Office-CommandBar renderer where child HWNDs
+/// do NOT expose the actual interactive controls, so we route or splice via COM UI Automation.
 const COMPOSITED_SHELL_CLASSES: &[&[u8]] = &[
     b"Chrome_RenderWidgetHostHWND",
+    b"Chrome_WidgetWin_0",
     b"Chrome_WidgetWin_1",
     b"Intermediate D3D Window",
     b"DirectUIHWND",
+    b"NetUIHWND",
+    b"MsoCommandBar",
     b"Windows.UI.Core.CoreWindow",
     b"Windows.UI.Composition.DesktopWindowContentBridge",
     b"Microsoft.UI.Content.DesktopChildSiteBridge",
@@ -68,6 +72,25 @@ const COMPOSITED_SHELL_CLASSES: &[&[u8]] = &[
     b"ApplicationFrameInputSinkWindow",
     b"HwndWrapper",
 ];
+
+/// Sibling overlay classes that draw an opaque visual surface over lower-Z sibling controls
+/// (e.g., WebView2/Monaco overlaid on top of a still-visible native VBE code pane).
+fn is_opaque_overlay_surface_slice(cls: &[u16], control_type: &str, style: u32, ex_style: u32) -> bool {
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    if eq_u16_ascii(cls, b"button") && (style & (BS_TYPEMASK as u32)) == (BS_GROUPBOX as u32) {
+        return false;
+    }
+    if is_composited_shell_slice(cls) {
+        return true;
+    }
+    // Custom opaque panes (such as native overlay containers) with WS_CLIPSIBLINGS or WebView host class
+    control_type == "Custom"
+        && (starts_with_u16_ascii(cls, b"Xlide")
+            || starts_with_u16_ascii(cls, b"WebView")
+            || starts_with_u16_ascii(cls, b"CubitOverlay"))
+}
 
 #[derive(Debug, Clone)]
 pub struct FastResolvedRef {
@@ -420,9 +443,13 @@ impl Win32FastIntrospector {
             }
         }
 
-        // 2. Enumerate native child HWNDs with zero-heap stack class check & ancestor viewport clipping!
+        // 2. Enumerate native child HWNDs in Win32 Z-order (front-to-back) with zero-heap stack
+        // class classification, ancestor viewport clipping, AND sibling Z-order occlusion culling!
         let mut cls_buf = [0u16; 96];
         let self_pid = std::process::id();
+        // Opaque higher-Z sibling overlay surfaces `(hwnd, clipped_screen_rect)` encountered so far.
+        let mut higher_opaque_overlays: Vec<(HWND, Rect)> = Vec::new();
+        let mut occluded_sibling_count = 0usize;
 
         for child in raw_children {
             total_visited += 1;
@@ -437,7 +464,53 @@ impl Win32FastIntrospector {
             }
             let (effective_rect, clipped_offscreen) =
                 compute_clipped_screen_rect(child, root_hwnd, root_rect);
-            let is_offscreen = !visible || effective_rect.is_empty() || clipped_offscreen;
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            let ex_style = unsafe { GetWindowLongW(child, GWL_EXSTYLE) } as u32;
+            let (control_type, patterns, is_interactive) = classify_win32_slice(cls_slice, style);
+
+            // Check whether an opaque higher-Z sibling overlay (such as WebView2/Monaco covering
+            // a still-visible native VBE code pane) hides >= 85% of this child's visible surface.
+            let mut occluded_by_sibling = false;
+            if visible && !effective_rect.is_empty() && !clipped_offscreen {
+                let child_area = (effective_rect.width as i64) * (effective_rect.height as i64);
+                if child_area > 0 {
+                    for &(occ_hwnd, occ_rect) in &higher_opaque_overlays {
+                        if occ_hwnd == child {
+                            continue;
+                        }
+                        // Never treat a parent/ancestor or child/descendant as a sibling occluder.
+                        let related = unsafe {
+                            IsChild(occ_hwnd, child).as_bool() || IsChild(child, occ_hwnd).as_bool()
+                        };
+                        if related {
+                            continue;
+                        }
+                        if let Some(inter) = effective_rect.intersect(occ_rect) {
+                            let inter_area = (inter.width as i64) * (inter.height as i64);
+                            if inter_area * 100 >= child_area * 85 {
+                                occluded_by_sibling = true;
+                                occluded_sibling_count += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Record visible opaque overlay surfaces so lower-Z siblings covered by them are culled.
+            if visible
+                && !effective_rect.is_empty()
+                && !clipped_offscreen
+                && !occluded_by_sibling
+                && effective_rect.width >= 32
+                && effective_rect.height >= 24
+                && is_opaque_overlay_surface_slice(cls_slice, control_type, style, ex_style)
+            {
+                higher_opaque_overlays.push((child, effective_rect));
+            }
+
+            let is_offscreen =
+                !visible || effective_rect.is_empty() || clipped_offscreen || occluded_by_sibling;
             if pump_responsive && is_comp_cls && !is_offscreen {
                 composited_candidates.push(child);
             }
@@ -449,13 +522,11 @@ impl Win32FastIntrospector {
                 break;
             }
 
-            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
             let ctrl_id = unsafe { GetWindowLongW(child, GWL_ID) };
             let enabled = unsafe { IsWindowEnabled(child) }.as_bool();
             let child_raw = child.0 as u64;
             let has_focus = focused_hwnd == Some(child_raw);
 
-            let (control_type, patterns, is_interactive) = classify_win32_slice(cls_slice, style);
             if is_interactive {
                 interactive_count += 1;
             }
@@ -518,6 +589,9 @@ impl Win32FastIntrospector {
                 String::new()
             };
             let class_str = String::from_utf16_lossy(cls_slice);
+            if occluded_by_sibling && expand_state.is_none() {
+                expand_state = Some("occluded_by_sibling".into());
+            }
 
             entries.push((
                 AxNode {
@@ -579,11 +653,28 @@ impl Win32FastIntrospector {
             }
         }
 
-        if pump_responsive && !force && (composited_child_found && interactive_count < 2) {
+        if pump_responsive
+            && !force
+            && composited_candidates.is_empty()
+            && (composited_child_found && interactive_count < 2)
+        {
             return Ok(None);
         }
-        if pump_responsive && !force && interactive_count == 0 && entries.len() <= 2 && !has_transient_popups {
+        if pump_responsive
+            && !force
+            && composited_candidates.is_empty()
+            && interactive_count == 0
+            && entries.len() <= 2
+            && !has_transient_popups
+        {
             return Ok(None);
+        }
+
+        // Attach sibling-occlusion summary onto root node expand_state when responsive.
+        if pump_responsive && occluded_sibling_count > 0 {
+            if let Some((root_node, _, _)) = entries.first_mut() {
+                root_node.expand_state = Some(format!("sibling_occluded:{occluded_sibling_count}"));
+            }
         }
 
         // Sort children: keep active transient popup items (`is_popup == true`) at the top,
@@ -1015,14 +1106,47 @@ pub fn query_trackbar_info(hwnd_raw: u64) -> Option<(i32, i32, i32)> {
     }
 }
 
-/// Keeps only outermost composited island HWNDs so nested children (e.g. `Chrome_RenderWidgetHostHWND`
-/// inside `Chrome_WidgetWin_0`) are not traversed twice by UIA.
+/// Selects optimal composited island roots for UIA splicing:
+/// - Inside WebView2/Chromium trees (`Chrome_WidgetWin_0` -> `Chrome_WidgetWin_1` -> `Chrome_RenderWidgetHostHWND`),
+///   prefers `Chrome_RenderWidgetHostHWND` directly (jumping straight to the ~10ms Chromium DOM root
+///   and ignoring empty `Intermediate D3D Window` GPU surfaces).
+/// - For all other composited islands (`NetUIHWND`, `MsoCommandBar`, `SysTabControl32`, XAML), keeps outermost roots.
 fn dedup_outermost_islands(candidates: &[HWND], root_hwnd: HWND) -> Vec<u64> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(candidates.len());
-    for &cand in candidates {
+    let mut cls_buf = [0u16; 96];
+    let mut render_hosts: Vec<HWND> = Vec::new();
+    for &c in candidates {
+        let s = read_class_slice(c, &mut cls_buf);
+        if starts_with_u16_ascii(s, b"Chrome_RenderWidgetHostHWND") {
+            render_hosts.push(c);
+        }
+    }
+
+    let mut filtered: Vec<HWND> = Vec::with_capacity(candidates.len());
+    for &c in candidates {
+        let s = read_class_slice(c, &mut cls_buf);
+        if !render_hosts.is_empty() {
+            // Skip D3D swapchain helper surface when Chrome_RenderWidgetHostHWND is present.
+            if starts_with_u16_ascii(s, b"Intermediate D3D Window") {
+                continue;
+            }
+            // Skip outer Chrome_WidgetWin_0/1 shells that wrap a discovered Chrome_RenderWidgetHostHWND.
+            if (starts_with_u16_ascii(s, b"Chrome_WidgetWin_0")
+                || starts_with_u16_ascii(s, b"Chrome_WidgetWin_1"))
+                && render_hosts
+                    .iter()
+                    .any(|&rh| rh != c && unsafe { IsChild(c, rh) }.as_bool())
+            {
+                continue;
+            }
+        }
+        filtered.push(c);
+    }
+
+    let mut out = Vec::with_capacity(filtered.len());
+    for &cand in &filtered {
         let mut has_cand_ancestor = false;
         let mut cur = cand;
         for _ in 0..10 {
@@ -1032,7 +1156,7 @@ fn dedup_outermost_islands(candidates: &[HWND], root_hwnd: HWND) -> Vec<u64> {
             if parent.0.is_null() || parent == root_hwnd {
                 break;
             }
-            if candidates.contains(&parent) {
+            if filtered.contains(&parent) {
                 has_cand_ancestor = true;
                 break;
             }
@@ -1791,14 +1915,30 @@ fn query_combobox_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn is_invisible_bidi_or_zw(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn truncate_clean(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    let needs_clean = trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\t');
+    let needs_clean = trimmed
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\t') || is_invisible_bidi_or_zw(c));
     if !needs_clean && trimmed.len() <= max_chars {
         return trimmed.to_string();
     }
-    let cleaned = if needs_clean {
-        trimmed.replace(['\r', '\n', '\t'], " ")
+    let cleaned: String = if needs_clean {
+        trimmed
+            .chars()
+            .filter(|&c| !is_invisible_bidi_or_zw(c))
+            .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+            .collect()
     } else {
         trimmed.to_string()
     };
