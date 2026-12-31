@@ -485,6 +485,13 @@ pub struct WindowAuthInfo {
     pub is_transient_popup: bool,
 }
 
+pub fn is_transient_popup_window_hwnd(hwnd_raw: u64) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    is_transient_popup_hwnd(HWND(hwnd_raw as *mut c_void))
+}
+
 fn is_transient_popup_hwnd(hwnd: HWND) -> bool {
     let mut buf = [0u16; 32];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -492,7 +499,10 @@ fn is_transient_popup_hwnd(hwnd: HWND) -> bool {
         return false;
     }
     let slice = &buf[..n as usize];
-    eq_u16_ascii_case(slice, b"#32768") || eq_u16_ascii_case(slice, b"ComboLBox")
+    eq_u16_ascii_case(slice, b"#32768")
+        || eq_u16_ascii_case(slice, b"ComboLBox")
+        || eq_u16_ascii_case(slice, b"tooltips_class32")
+        || eq_u16_ascii_case(slice, b"CubitTooltipPopupClass")
 }
 
 fn eq_u16_ascii_case(u: &[u16], ascii: &[u8]) -> bool {

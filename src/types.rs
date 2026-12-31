@@ -650,6 +650,13 @@ pub enum Action {
         #[serde(default)]
         duration_ms: u32,
     },
+    /// Smoothly move onto `target` and dwell for `dwell_ms` so tooltips (`tooltips_class32`),
+    /// hover cards, or hover-reveal controls materialize before observation.
+    Hover {
+        target: ActionTarget,
+        #[serde(default = "default_hover_probe_ms")]
+        dwell_ms: u64,
+    },
     Click {
         target: ActionTarget,
         #[serde(default)]
@@ -837,6 +844,9 @@ fn default_drag_steps() -> u32 {
 fn default_hover_dwell_ms() -> u64 {
     35
 }
+fn default_hover_probe_ms() -> u64 {
+    160
+}
 fn default_scroll_delta_y() -> i32 {
     -3
 }
@@ -994,6 +1004,103 @@ pub struct StepResult {
     pub observed_change: bool,
     pub state_changed: bool,
     pub observation: ObserveResult,
+}
+
+/// Multi-window / multi-process workspace observation options for cross-application causal debugging.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceObserveOptions {
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    #[serde(default)]
+    pub process_names: Vec<String>,
+    #[serde(default)]
+    pub title_patterns: Vec<String>,
+    /// When true (default), restricts to windows authorized by active `GuardrailsConfig` if explicit rules exist.
+    #[serde(default = "default_true")]
+    pub authorized_only: bool,
+    #[serde(default)]
+    pub ax_format: AxFormat,
+    #[serde(default)]
+    pub introspect_mode: IntrospectMode,
+    #[serde(default = "default_uia_max_nodes")]
+    pub max_nodes_per_window: u32,
+    #[serde(default)]
+    pub include_offscreen: bool,
+    /// Capture each workspace window and pack into a single multi-process visual contact sheet.
+    #[serde(default)]
+    pub include_contact_sheet: bool,
+    #[serde(default = "default_max_width")]
+    pub max_width: u32,
+    #[serde(default = "default_true")]
+    pub include_events: bool,
+}
+
+impl Default for WorkspaceObserveOptions {
+    fn default() -> Self {
+        Self {
+            pids: Vec::new(),
+            process_names: Vec::new(),
+            title_patterns: Vec::new(),
+            authorized_only: true,
+            ax_format: AxFormat::Compact,
+            introspect_mode: IntrospectMode::Auto,
+            max_nodes_per_window: 180,
+            include_offscreen: false,
+            include_contact_sheet: false,
+            max_width: 1440,
+            include_events: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWindowEntry {
+    pub window: WindowInfo,
+    pub changed: bool,
+    pub is_new: bool,
+    pub introspect_backend: String,
+    pub ax_text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub delta_highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceObserveResult {
+    pub timestamp_ms: u64,
+    pub process_count: usize,
+    pub window_count: usize,
+    pub any_changed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub new_windows: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub closed_windows: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub causal_summary: Vec<String>,
+    pub windows: Vec<WorkspaceWindowEntry>,
+    pub cursor: CursorState,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub events: Vec<DesktopEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact_sheet: Option<EncodedImage>,
+    pub diagnostics: Diagnostics,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceStepRequest {
+    pub actions: Vec<Action>,
+    #[serde(default)]
+    pub settle: SettleOptions,
+    #[serde(default)]
+    pub workspace: WorkspaceObserveOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceStepResult {
+    pub actions: Vec<ActionOutcome>,
+    pub settled: bool,
+    pub workspace_changed: bool,
+    pub observation: WorkspaceObserveResult,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -148,6 +148,11 @@ impl InputController {
         }
     }
 
+    pub fn has_explicit_guardrails(&self) -> bool {
+        let cfg = self.guardrails.read();
+        Self::has_explicit_auth_rules(&cfg) || cfg.require_authorization
+    }
+
     fn has_explicit_auth_rules(cfg: &GuardrailsConfig) -> bool {
         cfg.allowed_hwnd.is_some()
             || cfg.allowed_pid.is_some()

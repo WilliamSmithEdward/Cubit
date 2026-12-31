@@ -12,12 +12,15 @@ use cubit::fuzz_sandbox::run_fuzz_puzzle;
 use cubit::ipc::DEFAULT_PIPE_NAME;
 use cubit::ipc::pipe_client::PipeClient;
 use cubit::ipc::pipe_server::run_pipe_server;
-use cubit::mcp::run_mcp_stdio;
+use cubit::mcp::{format_workspace_text, run_mcp_stdio};
+use cubit::mystery_lab::run_mystery_worker;
 use cubit::script::ScriptRequest;
 use cubit::test_target::run_standalone_test_target;
 use cubit::types::{
-    Action, ActionTarget, AxFormat, BurstCaptureOptions, ImageFormat, IntrospectMode, MouseButton,
-    ObserveOptions, ObserveTarget, OverlayMode, Rect, SettleOptions, StepRequest,
+    Action, ActionTarget, AxFormat, BurstCaptureOptions, GuardrailsConfig, ImageFormat,
+    IntrospectMode, MouseButton, ObserveOptions, ObserveTarget, OverlayMode, Rect, SettleOptions,
+    StepRequest, WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest,
+    WorkspaceStepResult,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -109,10 +112,64 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Execute a JSON StepRequest (actions + smart settle + observe)
+    /// Execute a JSON StepRequest (actions + smart settle + observe, or multi-process --workspace step!)
     Step {
-        /// JSON string for StepRequest (or array of Action objects)
+        /// JSON string for StepRequest, WorkspaceStepRequest, or array of Action objects
         json_payload: String,
+        /// Observe all tracked workspace processes and return cross-process causal deltas
+        #[arg(short, long)]
+        workspace: bool,
+        /// Use diff AX format instead of full compact tree
+        #[arg(short, long)]
+        diff: bool,
+        /// Print raw JSON instead of concise agent summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Multi-process workspace introspection with unified `@e1..@eN` refs and cross-process causal deltas
+    Workspace {
+        /// Comma-separated process IDs to observe
+        #[arg(long)]
+        pids: Option<String>,
+        /// Comma-separated window title substrings to observe
+        #[arg(long)]
+        titles: Option<String>,
+        /// Comma-separated process name substrings to observe
+        #[arg(long)]
+        procs: Option<String>,
+        /// Use diff AX format
+        #[arg(short, long)]
+        diff: bool,
+        /// Include non-authorized windows too
+        #[arg(long)]
+        all: bool,
+        /// Render a multi-window Set-of-Marks contact sheet image
+        #[arg(long)]
+        contact_sheet: bool,
+        /// Output path for contact sheet JPEG
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or configure safety guardrails on the running daemon
+    Guardrails {
+        /// Comma-separated authorized process IDs
+        #[arg(long)]
+        pids: Option<String>,
+        /// Comma-separated authorized window title patterns
+        #[arg(long)]
+        titles: Option<String>,
+        /// Comma-separated authorized window HWNDs
+        #[arg(long)]
+        hwnds: Option<String>,
+        #[arg(long)]
+        require_auth: bool,
+        #[arg(long)]
+        auto_unocclude: bool,
+        /// Clear all guardrails back to default
+        #[arg(long)]
+        clear: bool,
     },
     /// Execute a local interwoven JSON ScriptRequest (actions, focus validation, branching, loops)
     Script {
@@ -180,6 +237,22 @@ enum Command {
     },
     /// Launch the built-in native Win32 latency test target window
     TestTarget,
+    /// Launch a blind, non-deterministic multi-process IDE + Office mystery troubleshooting session
+    LaunchMystery {
+        /// Complexity level 1..=4 (default 4)
+        #[arg(long, default_value_t = 4)]
+        level: u8,
+    },
+    /// Check public outcome telemetry of a live mystery session (without revealing hidden faults)
+    MysteryStatus {
+        #[arg(long)]
+        bus: String,
+    },
+    /// Stop and clean up a live mystery session
+    MysteryStop {
+        #[arg(long)]
+        bus: String,
+    },
     /// Internal multi-process fuzz worker child process
     #[command(hide = true)]
     MpWorker {
@@ -188,6 +261,24 @@ enum Command {
         #[arg(long)]
         role: String,
     },
+    /// Internal non-deterministic mystery worker child process
+    #[command(hide = true)]
+    MysteryWorker {
+        #[arg(long)]
+        bus: String,
+        #[arg(long)]
+        role: String,
+    },
+}
+
+fn read_json_arg(raw: &str) -> Result<Value> {
+    let text = if let Some(path) = raw.strip_prefix('@') {
+        fs::read_to_string(path.trim())
+            .map_err(|e| anyhow!("Failed to read JSON payload file '{}': {e}", path.trim()))?
+    } else {
+        raw.to_string()
+    };
+    Ok(serde_json::from_str(&text)?)
 }
 
 fn parse_target_str(s: &str) -> Result<ObserveTarget> {
@@ -469,28 +560,223 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Step { json_payload } => {
-            let v: Value = serde_json::from_str(json_payload)?;
-            let req: StepRequest = if v.is_array() {
-                StepRequest {
-                    actions: serde_json::from_value(v)?,
-                    settle: SettleOptions::default(),
-                    observe: ObserveOptions::default(),
+        Command::Step {
+            json_payload,
+            workspace,
+            diff,
+            json: as_json,
+        } => {
+            let v: Value = read_json_arg(json_payload)?;
+            if *workspace {
+                let mut req: WorkspaceStepRequest = if v.is_array() {
+                    WorkspaceStepRequest {
+                        actions: serde_json::from_value(v)?,
+                        settle: SettleOptions::default(),
+                        workspace: WorkspaceObserveOptions {
+                            ax_format: if *diff { AxFormat::Diff } else { AxFormat::Compact },
+                            ..Default::default()
+                        },
+                    }
+                } else {
+                    serde_json::from_value(v)?
+                };
+                if *diff {
+                    req.workspace.ax_format = AxFormat::Diff;
+                }
+                let val = call_daemon_or_local(&cli, "step_workspace", serde_json::to_value(&req)?)?;
+                if *as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let res: WorkspaceStepResult = serde_json::from_value(val)?;
+                    println!(
+                        "STEP_WORKSPACE actions={} settled={} workspace_changed={}",
+                        res.actions.len(),
+                        res.settled,
+                        res.workspace_changed
+                    );
+                    for a in &res.actions {
+                        println!(
+                            "  [{}] {} ok={} ({:.2}ms) pt={:?} {}",
+                            a.index,
+                            a.action,
+                            a.ok,
+                            a.elapsed_us as f64 / 1000.0,
+                            a.resolved_point,
+                            a.note.as_deref().unwrap_or("")
+                        );
+                    }
+                    print!("{}", format_workspace_text(&res.observation));
                 }
             } else {
-                serde_json::from_value(v)?
-            };
-            let mut val = call_daemon_or_local(&cli, "step", serde_json::to_value(&req)?)?;
-            if let Some(img) = val
-                .pointer_mut("/observation/image")
-                .and_then(|i| i.as_object_mut())
-            {
-                img.insert("base64".into(), Value::String("<omitted>".into()));
+                let mut req: StepRequest = if v.is_array() {
+                    StepRequest {
+                        actions: serde_json::from_value(v)?,
+                        settle: SettleOptions::default(),
+                        observe: ObserveOptions::default(),
+                    }
+                } else {
+                    serde_json::from_value(v)?
+                };
+                if *diff {
+                    req.observe.ax_format = AxFormat::Diff;
+                }
+                let mut val = call_daemon_or_local(&cli, "step", serde_json::to_value(&req)?)?;
+                if let Some(img) = val
+                    .pointer_mut("/observation/image")
+                    .and_then(|i| i.as_object_mut())
+                {
+                    img.insert("base64".into(), Value::String("<omitted>".into()));
+                }
+                if *as_json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    let step: cubit::types::StepResult = serde_json::from_value(val)?;
+                    println!(
+                        "STEP actions={} settled={} state_changed={}",
+                        step.actions.len(),
+                        step.settled,
+                        step.state_changed
+                    );
+                    for a in &step.actions {
+                        println!(
+                            "  [{}] {} ok={} ({:.2}ms) pt={:?} {}",
+                            a.index,
+                            a.action,
+                            a.ok,
+                            a.elapsed_us as f64 / 1000.0,
+                            a.resolved_point,
+                            a.note.as_deref().unwrap_or("")
+                        );
+                    }
+                    for w in &step.observation.diagnostics.warnings {
+                        println!("  ! {w}");
+                    }
+                    if let Some(ax) = &step.observation.ax_compact {
+                        print!("{ax}");
+                    }
+                }
             }
-            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Workspace {
+            pids,
+            titles,
+            procs,
+            diff,
+            all,
+            contact_sheet,
+            out,
+            json: as_json,
+        } => {
+            let parse_csv = |opt: &Option<String>| -> Vec<String> {
+                opt.as_ref()
+                    .map(|s| {
+                        s.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let parsed_pids: Vec<u32> = parse_csv(pids)
+                .into_iter()
+                .filter_map(|p| p.parse::<u32>().ok())
+                .collect();
+            let opts = WorkspaceObserveOptions {
+                pids: parsed_pids,
+                title_patterns: parse_csv(titles),
+                process_names: parse_csv(procs),
+                authorized_only: !*all,
+                ax_format: if *diff { AxFormat::Diff } else { AxFormat::Compact },
+                include_contact_sheet: *contact_sheet || out.is_some(),
+                ..Default::default()
+            };
+            let val = call_daemon_or_local(&cli, "observe_workspace", serde_json::to_value(&opts)?)?;
+            let ws: WorkspaceObserveResult = serde_json::from_value(val.clone())?;
+            if let Some(out_path) = out {
+                if let Some(sheet) = &ws.contact_sheet {
+                    let bytes = BASE64.decode(&sheet.base64)?;
+                    fs::write(out_path, &bytes)?;
+                    eprintln!(
+                        "Saved workspace contact sheet {} ({}x{}, {:.1} KB)",
+                        out_path.display(),
+                        sheet.width,
+                        sheet.height,
+                        bytes.len() as f64 / 1024.0
+                    );
+                }
+            }
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                print!("{}", format_workspace_text(&ws));
+            }
+        }
+        Command::Guardrails {
+            pids,
+            titles,
+            hwnds,
+            require_auth,
+            auto_unocclude,
+            clear,
+        } => {
+            if *clear {
+                let val = call_daemon_or_local(
+                    &cli,
+                    "set_guardrails",
+                    serde_json::to_value(GuardrailsConfig::default())?,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if pids.is_none()
+                && titles.is_none()
+                && hwnds.is_none()
+                && !*require_auth
+                && !*auto_unocclude
+            {
+                let val = call_daemon_or_local(&cli, "get_guardrails", Value::Null)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let split_csv = |opt: &Option<String>| -> Vec<String> {
+                    opt.as_ref()
+                        .map(|s| {
+                            s.split(',')
+                                .map(|p| p.trim().to_string())
+                                .filter(|p| !p.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let authorized_pids: Vec<u32> = split_csv(pids)
+                    .into_iter()
+                    .filter_map(|p| p.parse::<u32>().ok())
+                    .collect();
+                let authorized_hwnds: Vec<u64> = split_csv(hwnds)
+                    .into_iter()
+                    .filter_map(|h| {
+                        if let Some(hex) = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")) {
+                            u64::from_str_radix(hex, 16).ok()
+                        } else {
+                            h.parse::<u64>().ok()
+                        }
+                    })
+                    .collect();
+                let cfg = GuardrailsConfig {
+                    require_authorization: *require_auth
+                        || !authorized_pids.is_empty()
+                        || !authorized_hwnds.is_empty()
+                        || titles.is_some(),
+                    authorized_pids,
+                    authorized_hwnds,
+                    authorized_title_patterns: split_csv(titles),
+                    auto_unocclude: *auto_unocclude,
+                    ..Default::default()
+                };
+                let val = call_daemon_or_local(&cli, "set_guardrails", serde_json::to_value(&cfg)?)?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
         }
         Command::Script { json_payload } => {
-            let req: ScriptRequest = serde_json::from_str(json_payload)?;
+            let v = read_json_arg(json_payload)?;
+            let req: ScriptRequest = serde_json::from_value(v)?;
             let val = call_daemon_or_local(&cli, "run_script", serde_json::to_value(&req)?)?;
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
@@ -643,8 +929,23 @@ fn main() -> Result<()> {
         Command::TestTarget => {
             run_standalone_test_target()?;
         }
+        Command::LaunchMystery { level } => {
+            let val = call_daemon_or_local(&cli, "launch_mystery", json!({ "level": level }))?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::MysteryStatus { bus } => {
+            let val = call_daemon_or_local(&cli, "mystery_status", json!({ "bus": bus }))?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::MysteryStop { bus } => {
+            let val = call_daemon_or_local(&cli, "mystery_stop", json!({ "bus": bus }))?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
         Command::MpWorker { bus, role } => {
             run_multiproc_worker(bus, role)?;
+        }
+        Command::MysteryWorker { bus, role } => {
+            run_mystery_worker(bus, role)?;
         }
     }
 

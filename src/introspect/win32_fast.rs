@@ -143,6 +143,70 @@ impl Win32FastIntrospector {
         include_offscreen: bool,
         force: bool,
     ) -> Result<Option<(AxTreeSnapshot, Vec<u64>, usize)>> {
+        self.try_snapshot_internal(
+            root_hwnd_raw,
+            max_nodes,
+            include_offscreen,
+            force,
+            1,
+            false,
+            true,
+        )
+    }
+
+    /// Multi-window workspace-aware snapshot: starts `@eN` numbering at `start_ref_idx` and,
+    /// when `merge_into_latest_gen` is true, merges the new `@eN` handles into the active workspace
+    /// generation so `@e1..@e200` across 10+ separate process windows all stay simultaneously live!
+    pub fn try_snapshot_with_offset(
+        &self,
+        root_hwnd_raw: u64,
+        max_nodes: u32,
+        include_offscreen: bool,
+        force: bool,
+        start_ref_idx: usize,
+        merge_into_latest_gen: bool,
+    ) -> Result<Option<(AxTreeSnapshot, Vec<u64>, usize)>> {
+        self.try_snapshot_internal(
+            root_hwnd_raw,
+            max_nodes,
+            include_offscreen,
+            force,
+            start_ref_idx,
+            merge_into_latest_gen,
+            true,
+        )
+    }
+
+    /// Read-only snapshot for internal `ElementSelector` resolution: does NOT overwrite or shadow
+    /// the caller's `@eN` generation cache!
+    pub fn try_snapshot_readonly(
+        &self,
+        root_hwnd_raw: u64,
+        max_nodes: u32,
+        include_offscreen: bool,
+        force: bool,
+    ) -> Result<Option<(AxTreeSnapshot, Vec<u64>, usize)>> {
+        self.try_snapshot_internal(
+            root_hwnd_raw,
+            max_nodes,
+            include_offscreen,
+            force,
+            1,
+            false,
+            false,
+        )
+    }
+
+    fn try_snapshot_internal(
+        &self,
+        root_hwnd_raw: u64,
+        max_nodes: u32,
+        include_offscreen: bool,
+        force: bool,
+        start_ref_idx: usize,
+        merge_into_latest_gen: bool,
+        record_refs: bool,
+    ) -> Result<Option<(AxTreeSnapshot, Vec<u64>, usize)>> {
         let start = Instant::now();
         if root_hwnd_raw == 0 {
             return Ok(None);
@@ -161,6 +225,11 @@ impl Win32FastIntrospector {
         let mut root_pid = 0u32;
         let root_tid = unsafe { GetWindowThreadProcessId(root_hwnd, Some(&mut root_pid)) };
 
+        // Fast 25ms WM_NULL probe detects deadlocked/frozen UI threads 200x faster than Windows'
+        // 5-second IsHungAppWindow threshold. When false, we switch into Zero-Message Kernel-Only
+        // mode so we still extract every native control from win32k without blocking!
+        let pump_responsive = crate::introspect::windows::is_window_responsive(root_hwnd_raw, 25);
+
         let mut raw_children: Vec<HWND> = Vec::with_capacity(64);
         unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
@@ -175,17 +244,30 @@ impl Win32FastIntrospector {
             );
         }
 
-        // Also check for active transient popup menus (`#32768`) or dropdowns (`ComboLBox`) on `root_pid`!
-        let popup_menus = find_process_transient_popups(root_pid, true);
-        let combo_popups = find_process_transient_popups(root_pid, false);
-        let has_transient_popups = !popup_menus.is_empty() || !combo_popups.is_empty();
+        // Also check for active transient popup menus (`#32768`), dropdowns (`ComboLBox`),
+        // and native hover tooltips (`tooltips_class32`) on `root_pid` when responsive!
+        let (popup_menus, combo_popups, tooltip_popups) = if pump_responsive {
+            let pm = find_process_transient_popups(root_pid, PopupKind::Menu);
+            let cp = find_process_transient_popups(root_pid, PopupKind::ComboList);
+            let mut tp = find_process_transient_popups(root_pid, PopupKind::ToolTip);
+            tp.extend(find_process_transient_popups(root_pid, PopupKind::CustomToolTip));
+            (pm, cp, tp)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let has_transient_popups =
+            !popup_menus.is_empty() || !combo_popups.is_empty() || !tooltip_popups.is_empty();
 
-        if !force && raw_children.is_empty() && !has_transient_popups {
+        if !force && raw_children.is_empty() && !has_transient_popups && pump_responsive {
             return Ok(None);
         }
 
         let focused_hwnd = get_focused_child_hwnd(root_tid);
-        let root_title = get_window_title(root_hwnd);
+        let root_title = if pump_responsive {
+            get_window_title(root_hwnd)
+        } else {
+            read_hwnd_text_kernel(root_hwnd)
+        };
         let root_rect = get_hwnd_rect(root_hwnd);
         let root_class = String::from_utf16_lossy(root_cls_slice);
 
@@ -212,7 +294,11 @@ impl Win32FastIntrospector {
                 value: None,
                 toggle_state: None,
                 is_selected: None,
-                expand_state: None,
+                expand_state: if pump_responsive {
+                    None
+                } else {
+                    Some("message_pump:blocked".into())
+                },
                 patterns: Vec::new(),
                 hwnd: root_hwnd_raw,
                 pid: root_pid,
@@ -270,6 +356,49 @@ impl Win32FastIntrospector {
             }
         }
 
+        for tt_hwnd in tooltip_popups {
+            if entries.len() >= max_nodes as usize {
+                truncated = true;
+                break;
+            }
+            let tt_rect = get_hwnd_rect(tt_hwnd);
+            if tt_rect.is_empty() {
+                continue;
+            }
+            let mut tt_text = read_hwnd_text_msg(tt_hwnd, 10);
+            if tt_text.is_empty() {
+                tt_text = read_hwnd_text_kernel(tt_hwnd);
+            }
+            let clean_tt = truncate_clean(&tt_text, 256);
+            if clean_tt.is_empty() {
+                continue;
+            }
+            entries.push((
+                AxNode {
+                    ref_id: None,
+                    control_type: "ToolTip".into(),
+                    name: clean_tt,
+                    automation_id: String::new(),
+                    class_name: "tooltips_class32".into(),
+                    rect: tt_rect,
+                    depth: 1,
+                    is_enabled: true,
+                    is_offscreen: false,
+                    has_focus: false,
+                    is_focusable: false,
+                    value: None,
+                    toggle_state: None,
+                    is_selected: None,
+                    expand_state: None,
+                    patterns: Vec::new(),
+                    hwnd: tt_hwnd.0 as u64,
+                    pid: root_pid,
+                },
+                None,
+                true,
+            ));
+        }
+
         for clb_hwnd in combo_popups {
             if entries.len() >= max_nodes as usize {
                 truncated = true;
@@ -309,7 +438,7 @@ impl Win32FastIntrospector {
             let (effective_rect, clipped_offscreen) =
                 compute_clipped_screen_rect(child, root_hwnd, root_rect);
             let is_offscreen = !visible || effective_rect.is_empty() || clipped_offscreen;
-            if is_comp_cls && !is_offscreen {
+            if pump_responsive && is_comp_cls && !is_offscreen {
                 composited_candidates.push(child);
             }
             if !include_offscreen && is_offscreen {
@@ -331,7 +460,7 @@ impl Win32FastIntrospector {
                 interactive_count += 1;
             }
 
-            let text = if control_type == "Edit" || control_type == "ComboBox" {
+            let text = if pump_responsive && (control_type == "Edit" || control_type == "ComboBox") {
                 read_hwnd_text_msg(child, 10)
             } else {
                 read_hwnd_text_kernel(child)
@@ -341,40 +470,46 @@ impl Win32FastIntrospector {
             let mut toggle_state = None;
             let mut expand_state = None;
 
-            match control_type {
-                "Edit" => {
-                    value = Some(truncate_clean(&text, 256));
-                }
-                "CheckBox" | "RadioButton" => {
-                    name = truncate_clean(&text, 256);
-                    toggle_state = query_button_check_state(child);
-                }
-                "ComboBox" => {
-                    value = query_combobox_text(child).or_else(|| {
-                        if text.is_empty() {
-                            None
-                        } else {
-                            Some(truncate_clean(&text, 256))
+            if pump_responsive {
+                match control_type {
+                    "Edit" => {
+                        value = Some(truncate_clean(&text, 256));
+                    }
+                    "CheckBox" | "RadioButton" => {
+                        name = truncate_clean(&text, 256);
+                        toggle_state = query_button_check_state(child);
+                    }
+                    "ComboBox" => {
+                        value = query_combobox_text(child).or_else(|| {
+                            if text.is_empty() {
+                                None
+                            } else {
+                                Some(truncate_clean(&text, 256))
+                            }
+                        });
+                        name = truncate_clean(&text, 256);
+                    }
+                    "Slider" => {
+                        if let Some((pos, min_v, max_v)) = query_trackbar_info(child_raw) {
+                            value = Some(pos.to_string());
+                            expand_state = Some(format!("range:{min_v}..{max_v}"));
                         }
-                    });
-                    name = truncate_clean(&text, 256);
-                }
-                "Slider" => {
-                    if let Some((pos, min_v, max_v)) = query_trackbar_info(child_raw) {
-                        value = Some(pos.to_string());
-                        expand_state = Some(format!("range:{min_v}..{max_v}"));
+                        name = truncate_clean(&text, 256);
                     }
-                    name = truncate_clean(&text, 256);
-                }
-                "Tab" => {
-                    if let Some((cur, count)) = query_tab_summary(child) {
-                        value = Some(format!("tab:{cur}/{count}"));
+                    "Tab" => {
+                        if let Some((cur, count)) = query_tab_summary(child) {
+                            value = Some(format!("tab:{cur}/{count}"));
+                        }
+                        name = truncate_clean(&text, 256);
                     }
-                    name = truncate_clean(&text, 256);
+                    _ => {
+                        name = truncate_clean(&text, 256);
+                    }
                 }
-                _ => {
-                    name = truncate_clean(&text, 256);
-                }
+            } else if control_type == "Edit" {
+                value = Some(truncate_clean(&text, 256));
+            } else {
+                name = truncate_clean(&text, 256);
             }
 
             let automation_id = if ctrl_id != 0 {
@@ -409,8 +544,8 @@ impl Win32FastIntrospector {
                 false,
             ));
 
-            // Expand visible sub-items for `ListBox` and (in-process) `SysTabControl32`!
-            if !is_offscreen && entries.len() < max_nodes as usize {
+            // Expand visible sub-items for `ListBox` and (in-process) `SysTabControl32` when responsive!
+            if pump_responsive && !is_offscreen && entries.len() < max_nodes as usize {
                 if eq_u16_ascii(cls_slice, b"listbox") {
                     for (item_node, sub_off) in
                         extract_listbox_items(child, effective_rect, root_pid, 2, &class_str)
@@ -444,10 +579,10 @@ impl Win32FastIntrospector {
             }
         }
 
-        if !force && (composited_child_found && interactive_count < 2) {
+        if pump_responsive && !force && (composited_child_found && interactive_count < 2) {
             return Ok(None);
         }
-        if !force && interactive_count == 0 && entries.len() <= 2 && !has_transient_popups {
+        if pump_responsive && !force && interactive_count == 0 && entries.len() <= 2 && !has_transient_popups {
             return Ok(None);
         }
 
@@ -457,13 +592,17 @@ impl Win32FastIntrospector {
             entries[1..].sort_by_key(|(n, _, is_popup)| (!*is_popup, n.rect.y / 12, n.rect.x, n.depth));
         }
 
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = if !record_refs || merge_into_latest_gen {
+            self.generation.load(Ordering::Acquire)
+        } else {
+            self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let mut ref_map: HashMap<String, StoredFastRef> = HashMap::with_capacity(entries.len());
         let mut nodes: Vec<AxNode> = Vec::with_capacity(entries.len());
-        let mut next_idx = 1usize;
+        let mut next_idx = start_ref_idx.max(1);
 
         for (idx, (mut node, sub_offset, _)) in entries.into_iter().enumerate() {
-            if idx > 0 {
+            if idx > 0 && record_refs {
                 let assign_ref = node.is_focusable
                     || !node.patterns.is_empty()
                     || !node.name.is_empty()
@@ -486,11 +625,19 @@ impl Win32FastIntrospector {
             nodes.push(node);
         }
 
-        {
+        if record_refs {
             let mut gens = self.generations.lock();
-            gens.push_back((generation, ref_map));
-            while gens.len() > 4 {
-                gens.pop_front();
+            if merge_into_latest_gen {
+                if let Some((_, existing_map)) = gens.back_mut() {
+                    existing_map.extend(ref_map);
+                } else {
+                    gens.push_back((generation, ref_map));
+                }
+            } else {
+                gens.push_back((generation, ref_map));
+                while gens.len() > 4 {
+                    gens.pop_front();
+                }
             }
         }
 
@@ -511,6 +658,51 @@ impl Win32FastIntrospector {
         )))
     }
 
+    /// Starts a fresh `@eN` generation slot at the beginning of an `observe` or `observe_workspace` pass.
+    /// If a snapshot ultimately routes to pure `uia`, the empty latest map ensures older Win32 `@eN`
+    /// refs never shadow fresh pure-UIA `@eN` refs.
+    pub fn begin_generation(&self) -> u64 {
+        let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut gens = self.generations.lock();
+        gens.push_back((g, HashMap::new()));
+        while gens.len() > 4 {
+            gens.pop_front();
+        }
+        g
+    }
+
+    /// Resolves a `@eN` ref ONLY against the latest `win32_fast` generation (preventing stale
+    /// older generations from shadowing fresh `uia_island` refs in hybrid snapshots!).
+    pub fn resolve_ref_latest(&self, ref_id: &str) -> Option<FastResolvedRef> {
+        let normalized = normalize_ref_id(ref_id);
+        let gens = self.generations.lock();
+        let (_, map) = gens.back()?;
+        let stored = map.get(&normalized)?;
+        Self::materialize_stored_ref(&normalized, stored)
+    }
+
+    /// Strict latest-generation resolver:
+    /// - `Some(Ok(resolved))` if `ref_id` is in the latest generation and its HWND is still alive.
+    /// - `Some(Err(...))` if `ref_id` WAS assigned in the latest generation, but its HWND closed before
+    ///   action execution (preventing dangerous fallback to an unrelated `@eN` from an older turn).
+    /// - `None` if `ref_id` was not assigned by `win32_fast` in the latest generation (e.g. `uia_island`).
+    pub fn resolve_ref_latest_checked(&self, ref_id: &str) -> Option<Result<FastResolvedRef>> {
+        let normalized = normalize_ref_id(ref_id);
+        let gens = self.generations.lock();
+        let (_, map) = gens.back()?;
+        let stored = map.get(&normalized)?;
+        match Self::materialize_stored_ref(&normalized, stored) {
+            Some(res) => Some(Ok(res)),
+            None => Some(Err(anyhow!(
+                "Element {} ({} \"{}\", hwnd=0x{:X}) no longer exists (window or popup closed since last snapshot)",
+                normalized,
+                stored.node.control_type,
+                stored.node.name,
+                stored.hwnd
+            ))),
+        }
+    }
+
     /// Resolves a cached `@eN` ref to its LIVE current physical bounding rectangle in ~2 microseconds,
     /// preserving sub-item offsets (`MenuItem`, `ListItem`, `TabItem`) and ancestor viewport clipping!
     pub fn resolve_ref(&self, ref_id: &str) -> Option<FastResolvedRef> {
@@ -518,53 +710,66 @@ impl Win32FastIntrospector {
         let gens = self.generations.lock();
         for (_, map) in gens.iter().rev() {
             if let Some(stored) = map.get(&normalized) {
-                let hwnd = HWND(stored.hwnd as *mut c_void);
-                if unsafe { IsWindow(hwnd) }.as_bool() {
-                    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-                    let (rect, clipped_off) = if let Some((dx, dy, w, h)) = stored.sub_offset {
-                        let base = get_hwnd_rect(hwnd);
-                        if base.is_empty() {
-                            (stored.node.rect, !visible)
-                        } else {
-                            let sub_r = Rect::new(base.x + dx, base.y + dy, w, h);
-                            let vis = base.intersect(sub_r).unwrap_or(sub_r);
-                            (vis, !visible || base.intersect(sub_r).is_none())
-                        }
-                    } else {
-                        let root_h = HWND(stored.root_hwnd as *mut c_void);
-                        let root_r = if stored.root_hwnd != 0 && unsafe { IsWindow(root_h) }.as_bool() {
-                            get_hwnd_rect(root_h)
-                        } else {
-                            get_hwnd_rect(hwnd)
-                        };
-                        let (eff, off) = compute_clipped_screen_rect(hwnd, root_h, root_r);
-                        let r = if !eff.is_empty() { eff } else { stored.node.rect };
-                        (r, !visible || off)
-                    };
-                    let is_enabled = if stored.sub_offset.is_some() {
-                        stored.node.is_enabled && unsafe { IsWindowEnabled(hwnd) }.as_bool()
-                    } else {
-                        unsafe { IsWindowEnabled(hwnd) }.as_bool()
-                    };
-                    return Some(FastResolvedRef {
-                        ref_id: normalized,
-                        hwnd: stored.hwnd,
-                        rect,
-                        center: rect.center(),
-                        is_enabled,
-                        is_offscreen: clipped_off,
-                        name: stored.node.name.clone(),
-                        control_type: stored.node.control_type.clone(),
-                    });
+                if let Some(res) = Self::materialize_stored_ref(&normalized, stored) {
+                    return Some(res);
                 }
             }
         }
         None
     }
 
+    fn materialize_stored_ref(normalized: &str, stored: &StoredFastRef) -> Option<FastResolvedRef> {
+        let hwnd = HWND(stored.hwnd as *mut c_void);
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return None;
+        }
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let (rect, clipped_off) = if let Some((dx, dy, w, h)) = stored.sub_offset {
+            let base = get_hwnd_rect(hwnd);
+            if base.is_empty() {
+                (stored.node.rect, !visible)
+            } else {
+                let sub_r = Rect::new(base.x + dx, base.y + dy, w, h);
+                let vis = base.intersect(sub_r).unwrap_or(sub_r);
+                (vis, !visible || base.intersect(sub_r).is_none())
+            }
+        } else {
+            let root_h = HWND(stored.root_hwnd as *mut c_void);
+            let root_r = if stored.root_hwnd != 0 && unsafe { IsWindow(root_h) }.as_bool() {
+                get_hwnd_rect(root_h)
+            } else {
+                get_hwnd_rect(hwnd)
+            };
+            let (eff, off) = compute_clipped_screen_rect(hwnd, root_h, root_r);
+            let r = if !eff.is_empty() { eff } else { stored.node.rect };
+            (r, !visible || off)
+        };
+        let is_enabled = if stored.sub_offset.is_some() {
+            stored.node.is_enabled && unsafe { IsWindowEnabled(hwnd) }.as_bool()
+        } else {
+            unsafe { IsWindowEnabled(hwnd) }.as_bool()
+        };
+        Some(FastResolvedRef {
+            ref_id: normalized.to_string(),
+            hwnd: stored.hwnd,
+            rect,
+            center: rect.center(),
+            is_enabled,
+            is_offscreen: clipped_off,
+            name: stored.node.name.clone(),
+            control_type: stored.node.control_type.clone(),
+        })
+    }
+
     /// Executes ultra-fast native Win32 control actions directly on the child HWND when available.
     pub fn try_native_action_invoke(&self, ref_id: &str) -> Option<Result<String>> {
-        let r = self.resolve_ref(ref_id)?;
+        let r = self.resolve_ref_latest(ref_id)?;
+        if !crate::introspect::windows::is_window_responsive(r.hwnd, 25) {
+            return Some(Err(anyhow!(
+                "Target HWND 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (check sibling processes for held locks)",
+                r.hwnd
+            )));
+        }
         if matches!(r.control_type.as_str(), "Button" | "CheckBox" | "RadioButton") {
             let hwnd = HWND(r.hwnd as *mut c_void);
             let mut out = 0usize;
@@ -590,7 +795,13 @@ impl Win32FastIntrospector {
     }
 
     pub fn try_native_set_value(&self, ref_id: &str, value: &str) -> Option<Result<String>> {
-        let r = self.resolve_ref(ref_id)?;
+        let r = self.resolve_ref_latest(ref_id)?;
+        if !crate::introspect::windows::is_window_responsive(r.hwnd, 25) {
+            return Some(Err(anyhow!(
+                "Target HWND 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (check sibling processes for held locks)",
+                r.hwnd
+            )));
+        }
         let hwnd = HWND(r.hwnd as *mut c_void);
         if r.control_type == "Edit" {
             let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
@@ -692,13 +903,14 @@ impl Win32FastIntrospector {
         None
     }
 
-    /// Resolves a semantic `ElementSelector` live on `root_hwnd` in sub-millisecond time!
+    /// Resolves a semantic `ElementSelector` live on `root_hwnd` in sub-millisecond time
+    /// without clobbering active `@eN` refs!
     pub fn find_by_selector(
         &self,
         root_hwnd: u64,
         sel: &ElementSelector,
     ) -> Result<Option<AxNode>> {
-        let Some(snap) = self.try_snapshot(root_hwnd, 500, false, false)? else {
+        let Some((snap, _, _)) = self.try_snapshot_readonly(root_hwnd, 500, false, false)? else {
             return Ok(None);
         };
         Ok(match_selector_in_nodes(&snap.nodes, sel))
@@ -878,12 +1090,26 @@ fn compute_clipped_screen_rect(child: HWND, root_hwnd: HWND, root_rect: Rect) ->
     }
 }
 
-/// Ultra-fast class-atom search (~3 microseconds) for visible top-level `#32768` menus or `ComboLBox` dropdowns belonging to `pid`.
-fn find_process_transient_popups(pid: u32, is_menu: bool) -> Vec<HWND> {
+#[derive(Clone, Copy)]
+enum PopupKind {
+    Menu,
+    ComboList,
+    ToolTip,
+    CustomToolTip,
+}
+
+/// Ultra-fast class-atom search (~3 microseconds) for visible top-level `#32768` menus,
+/// `ComboLBox` dropdowns, or `tooltips_class32` tooltips belonging to `pid`.
+fn find_process_transient_popups(pid: u32, kind: PopupKind) -> Vec<HWND> {
     if pid == 0 {
         return Vec::new();
     }
-    let cls = if is_menu { w!("#32768") } else { w!("ComboLBox") };
+    let cls = match kind {
+        PopupKind::Menu => w!("#32768"),
+        PopupKind::ComboList => w!("ComboLBox"),
+        PopupKind::ToolTip => w!("tooltips_class32"),
+        PopupKind::CustomToolTip => w!("CubitTooltipPopupClass"),
+    };
     let mut out = Vec::new();
     let mut prev = HWND::default();
     for _ in 0..8 {

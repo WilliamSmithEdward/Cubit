@@ -54,6 +54,7 @@ pub struct UiaQueryOptions {
     pub budget_ms: u64,
     pub include_offscreen: bool,
     pub start_ref_index: usize,
+    pub merge_generation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -500,9 +501,17 @@ impl UiaWorkerState {
             }
         }
 
-        self.generations.push_back((generation, ref_map));
-        while self.generations.len() > 3 {
-            self.generations.pop_front();
+        if opts.merge_generation {
+            if let Some((_, existing)) = self.generations.back_mut() {
+                existing.extend(ref_map);
+            } else {
+                self.generations.push_back((generation, ref_map));
+            }
+        } else {
+            self.generations.push_back((generation, ref_map));
+            while self.generations.len() > 4 {
+                self.generations.pop_front();
+            }
         }
 
         Ok(AxTreeSnapshot {
@@ -735,6 +744,7 @@ impl UiaWorkerState {
             budget_ms: 80,
             include_offscreen: false,
             start_ref_index: 1,
+            merge_generation: false,
         })?;
         let name_q = name_contains.map(|s| s.to_ascii_lowercase());
         let id_q = automation_id.map(|s| s.to_ascii_lowercase());

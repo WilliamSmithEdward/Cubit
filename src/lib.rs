@@ -10,6 +10,7 @@ pub mod input;
 pub mod introspect;
 pub mod ipc;
 pub mod mcp;
+pub mod mystery_lab;
 pub mod script;
 pub mod test_target;
 pub mod types;

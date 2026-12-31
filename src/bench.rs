@@ -204,6 +204,7 @@ pub fn run_benchmark(
                     budget_ms: 80,
                     include_offscreen: false,
                     start_ref_index: 1,
+                    merge_generation: false,
                 },
                 500,
             ) {

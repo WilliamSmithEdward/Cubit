@@ -1,7 +1,9 @@
 use crate::engine::CubitEngine;
 use crate::ipc::dispatch_rpc;
 use crate::script::ScriptResult;
-use crate::types::{BurstCaptureResult, ObserveResult, StepResult};
+use crate::types::{
+    BurstCaptureResult, ObserveResult, StepResult, WorkspaceObserveResult, WorkspaceStepResult,
+};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufWriter, Write};
@@ -141,6 +143,20 @@ fn execute_mcp_tool(engine: &CubitEngine, tool: &str, args: Value) -> Value {
         "run_script" => match dispatch_rpc(engine, "run_script", args) {
             Ok(v) => match serde_json::from_value::<ScriptResult>(v) {
                 Ok(res) => format_script_mcp(&res),
+                Err(e) => mcp_error(&e.to_string()),
+            },
+            Err(e) => mcp_error(&e.to_string()),
+        },
+        "observe_workspace" => match dispatch_rpc(engine, "observe_workspace", args) {
+            Ok(v) => match serde_json::from_value::<WorkspaceObserveResult>(v) {
+                Ok(ws) => format_workspace_mcp(&ws),
+                Err(e) => mcp_error(&e.to_string()),
+            },
+            Err(e) => mcp_error(&e.to_string()),
+        },
+        "step_workspace" => match dispatch_rpc(engine, "step_workspace", args) {
+            Ok(v) => match serde_json::from_value::<WorkspaceStepResult>(v) {
+                Ok(ws) => format_workspace_step_mcp(&ws),
                 Err(e) => mcp_error(&e.to_string()),
             },
             Err(e) => mcp_error(&e.to_string()),
@@ -388,6 +404,96 @@ fn format_burst_mcp(burst: &BurstCaptureResult) -> Value {
     json!({ "content": content })
 }
 
+pub fn format_workspace_text(ws: &WorkspaceObserveResult) -> String {
+    let mut s = String::with_capacity(3072);
+    s.push_str(&format!(
+        "WORKSPACE procs={} windows={} changed={} elapsed={:.2}ms cursor=({},{} menu={} movesize={} clip={:?})\n",
+        ws.process_count,
+        ws.window_count,
+        ws.any_changed,
+        ws.elapsed_us as f64 / 1000.0,
+        ws.cursor.pos.x,
+        ws.cursor.pos.y,
+        ws.cursor.in_menu_mode,
+        ws.cursor.in_movesize,
+        ws.cursor.clip_rect
+    ));
+    if !ws.causal_summary.is_empty() {
+        s.push_str("CAUSAL_DELTAS:\n");
+        for line in &ws.causal_summary {
+            s.push_str(&format!("  * {line}\n"));
+        }
+    }
+    for warn in &ws.diagnostics.warnings {
+        s.push_str(&format!("  ! {warn}\n"));
+    }
+    for (idx, entry) in ws.windows.iter().enumerate() {
+        let w = &entry.window;
+        s.push_str(&format!(
+            "\n--- [{}] {}0x{:X} pid={} [{}] \"{}\" ({},{} {}x{}) backend={} changed={} ---\n",
+            idx + 1,
+            if w.is_foreground { "*FG* " } else { "" },
+            w.hwnd,
+            w.pid,
+            w.process_name,
+            w.title,
+            w.rect.x,
+            w.rect.y,
+            w.rect.width,
+            w.rect.height,
+            entry.introspect_backend,
+            entry.changed
+        ));
+        s.push_str(&entry.ax_text);
+    }
+    s
+}
+
+fn format_workspace_mcp(ws: &WorkspaceObserveResult) -> Value {
+    let mut content = vec![json!({
+        "type": "text",
+        "text": format_workspace_text(ws)
+    })];
+    if let Some(sheet) = &ws.contact_sheet {
+        content.push(json!({
+            "type": "image",
+            "data": sheet.base64,
+            "mimeType": sheet.mime_type
+        }));
+    }
+    json!({ "content": content })
+}
+
+fn format_workspace_step_mcp(step: &WorkspaceStepResult) -> Value {
+    let mut text = format!(
+        "STEP_WORKSPACE actions={} settled={} workspace_changed={}\n",
+        step.actions.len(),
+        step.settled,
+        step.workspace_changed
+    );
+    for a in &step.actions {
+        text.push_str(&format!(
+            "  [{}] {} ok={} ({:.2}ms) pt={:?} {}\n",
+            a.index,
+            a.action,
+            a.ok,
+            a.elapsed_us as f64 / 1000.0,
+            a.resolved_point,
+            a.note.as_deref().unwrap_or("")
+        ));
+    }
+    text.push_str(&format_workspace_text(&step.observation));
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some(sheet) = &step.observation.contact_sheet {
+        content.push(json!({
+            "type": "image",
+            "data": sheet.base64,
+            "mimeType": sheet.mime_type
+        }));
+    }
+    json!({ "content": content })
+}
+
 fn format_script_mcp(res: &ScriptResult) -> Value {
     let mut text = format!(
         "SCRIPT ok={} steps={} elapsed={:.2}ms error={:?}\n",
@@ -614,6 +720,35 @@ fn tool_definitions() -> Value {
                     "user_move_threshold_px": { "type": "integer" },
                     "auto_unocclude": { "type": "boolean" },
                     "kill_switch_tripped": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "observe_workspace",
+            "description": "Multi-process / multi-window causal workspace observer: introspects ALL authorized or matching windows across separate OS processes simultaneously into ONE unified `@e1..@eN` reference namespace, computes cross-process causal deltas since the last workspace snapshot, detects tooltips (`tooltips_class32`), popup menus (`#32768`), and dropdowns (`ComboLBox`), and optionally packs a labeled Set-of-Marks multi-window contact sheet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pids": { "type": "array", "items": { "type": "integer" } },
+                    "process_names": { "type": "array", "items": { "type": "string" } },
+                    "title_patterns": { "type": "array", "items": { "type": "string" } },
+                    "authorized_only": { "type": "boolean", "default": true },
+                    "ax_format": { "type": "string", "enum": ["compact", "diff", "digest"], "default": "compact" },
+                    "include_contact_sheet": { "type": "boolean", "default": false },
+                    "max_width": { "type": "integer", "default": 1440 }
+                }
+            }
+        },
+        {
+            "name": "step_workspace",
+            "description": "Execute 1..N actions (click, hover, staged_drag, scroll_until_visible, set_slider, type_text, press_key, etc.), wait for event-driven desktop settlement, and immediately observe ALL tracked processes, returning exact cross-application causal deltas and unified `@e1..@eN` refs in one round-trip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["actions"],
+                "properties": {
+                    "actions": { "type": "array", "items": { "type": "object" } },
+                    "settle": { "type": "object" },
+                    "workspace": { "type": "object" }
                 }
             }
         },

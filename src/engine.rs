@@ -1,5 +1,5 @@
 use crate::capture::CaptureEngine;
-use crate::capture::encode::{RawFrame, encode_frame, fast_frame_hash};
+use crate::capture::encode::{RawFrame, compose_contact_sheet, encode_frame, fast_frame_hash};
 use crate::capture::overlay::{draw_grid_overlay, draw_som_overlay};
 use crate::dpi::{init_dpi_awareness, precise_sleep};
 use crate::input::InputController;
@@ -20,13 +20,16 @@ use crate::introspect::windows::{
 use crate::script::{ScriptRequest, ScriptResult, run_script};
 use crate::types::{
     Action, ActionOutcome, ActionTarget, AxFormat, AxNode, AxTreeSnapshot, BurstCaptureOptions,
-    BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, GuardrailsConfig,
+    BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, GuardrailsConfig, ImageFormat,
     IntrospectMode, MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult,
     OverlayMode, PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult,
-    TimingBreakdown, WaitCondition, WaitResult, WindowInfo, elapsed_us, now_unix_ms,
+    TimingBreakdown, WaitCondition, WaitResult, WindowInfo, WorkspaceObserveOptions,
+    WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult, WorkspaceWindowEntry,
+    elapsed_us, now_unix_ms,
 };
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,6 +44,7 @@ pub struct CubitEngine {
     pub input: InputController,
     last_ax: Mutex<Option<AxTreeSnapshot>>,
     last_ax_sig: AtomicU64,
+    last_workspace_ax: Mutex<HashMap<u64, (WindowInfo, AxTreeSnapshot)>>,
     no_op_streak: AtomicU32,
     self_elevated: bool,
 }
@@ -56,6 +60,7 @@ impl CubitEngine {
             input: InputController::new(),
             last_ax: Mutex::new(None),
             last_ax_sig: AtomicU64::new(0),
+            last_workspace_ax: Mutex::new(HashMap::new()),
             no_op_streak: AtomicU32::new(0),
             self_elevated: is_current_process_elevated(),
         }
@@ -164,7 +169,7 @@ impl CubitEngine {
                 let mut fast_matched = false;
                 if *hwnd != 0 {
                     if let Ok(Some((snap, isl, nr))) =
-                        self.win32_fast.try_snapshot_with_islands(*hwnd, 500, false, false)
+                        self.win32_fast.try_snapshot_readonly(*hwnd, 500, false, false)
                     {
                         fast_matched = true;
                         islands = isl;
@@ -175,7 +180,7 @@ impl CubitEngine {
                     }
                 }
                 if fast_matched && !islands.is_empty() {
-                    let mut cur_ref = next_ref;
+                    let mut cur_ref = 900_000usize + next_ref;
                     for isl_hwnd in islands {
                         if let Ok(isl_snap) = self.uia.snapshot(
                             UiaQueryOptions {
@@ -185,6 +190,7 @@ impl CubitEngine {
                                 budget_ms: 60,
                                 include_offscreen: false,
                                 start_ref_index: cur_ref,
+                                merge_generation: true,
                             },
                             350,
                         ) {
@@ -203,6 +209,7 @@ impl CubitEngine {
                             budget_ms: 80,
                             include_offscreen: false,
                             start_ref_index: 1,
+                            merge_generation: false,
                         },
                         450,
                     ) {
@@ -221,6 +228,7 @@ impl CubitEngine {
                         budget_ms: 80,
                         include_offscreen: false,
                         start_ref_index: 1,
+                        merge_generation: false,
                     },
                     450,
                 ) {
@@ -341,11 +349,23 @@ impl CubitEngine {
             && !active_window.as_ref().map(|w| w.is_minimized).unwrap_or(false);
 
         // Run Screen Capture and Cached UIA Traversal IN PARALLEL so total latency = max(capture, uia)!
+        let target_responsive = target_hwnd == 0
+            || (!diagnostics.target_window_hung
+                && crate::introspect::windows::is_window_responsive(target_hwnd, 25));
+        if target_hwnd != 0 && !target_responsive {
+            diagnostics.target_window_hung = true;
+            diagnostics.warnings.push(format!(
+                "Target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (inspected via non-blocking kernel/DWM path)",
+                target_hwnd
+            ));
+        }
+
         let (cap_res, cap_us, uia_res, uia_us) = thread::scope(|s| {
             let cap_handle = if need_pixels {
                 Some(s.spawn(|| {
                     let t0 = Instant::now();
-                    let r = if opts.capture_occluded_window && target_hwnd != 0 {
+                    // Never invoke PrintWindow (WM_PRINT) on an unresponsive UI thread; fall back to DWM/DXGI capture_rect!
+                    let r = if opts.capture_occluded_window && target_hwnd != 0 && target_responsive {
                         self.capture
                             .capture_window_occluded(target_hwnd, capture_rect)
                     } else {
@@ -368,26 +388,44 @@ impl CubitEngine {
                     budget_ms: opts.uia_budget_ms.clamp(10, 3000),
                     include_offscreen,
                     start_ref_index: 1,
+                    merge_generation: false,
                 };
                 // Hard watchdog gives a small grace margin above budget_ms so it NEVER hangs!
                 let hard_timeout = uia_opts.budget_ms.saturating_add(350);
                 Some(s.spawn(move || {
                     let t0 = Instant::now();
+                    self.win32_fast.begin_generation();
                     // Tier-0 native Win32 fast-path (~0.2-0.6ms) + automatic UIA splicing for embedded
                     // composited islands (such as WebView2/Monaco hosted inside a native Win32 VBE window!).
                     if matches!(mode, IntrospectMode::Auto | IntrospectMode::Win32Fast)
                         && target_hwnd != 0
                     {
                         let force = matches!(mode, IntrospectMode::Win32Fast);
-                        match self.win32_fast.try_snapshot_with_islands(
+                        match self.win32_fast.try_snapshot_with_offset(
                             target_hwnd,
                             max_nodes,
                             include_offscreen,
                             force,
+                            1,
+                            true,
                         ) {
                             Ok(Some((mut snap, islands, mut next_ref))) => {
-                                let mut backend_tag = "win32_fast";
-                                if !force && !islands.is_empty() && snap.nodes.len() < max_nodes as usize {
+                                let pump_blocked = snap
+                                    .nodes
+                                    .first()
+                                    .and_then(|n| n.expand_state.as_deref())
+                                    == Some("message_pump:blocked");
+                                let mut backend_tag = if pump_blocked {
+                                    "win32_fast(pump_blocked)"
+                                } else {
+                                    "win32_fast"
+                                };
+                                if !pump_blocked
+                                    && !force
+                                    && !islands.is_empty()
+                                    && snap.nodes.len() < max_nodes as usize
+                                {
+                                    let mut first_isl = true;
                                     for isl_hwnd in islands {
                                         let rem_nodes = (max_nodes as usize)
                                             .saturating_sub(snap.nodes.len())
@@ -400,9 +438,11 @@ impl CubitEngine {
                                                 budget_ms: uia_opts.budget_ms,
                                                 include_offscreen,
                                                 start_ref_index: next_ref,
+                                                merge_generation: !first_isl,
                                             },
                                             hard_timeout,
                                         ) {
+                                            first_isl = false;
                                             snap.total_visited += isl_snap.total_visited;
                                             snap.truncated |= isl_snap.truncated;
                                             for mut n in isl_snap.nodes {
@@ -437,7 +477,16 @@ impl CubitEngine {
                             Err(_) => {}
                         }
                     }
-                    // Tier-1 Single-RPC Subtree / budgeted MTA COM UIA
+                    // Tier-1 Single-RPC Subtree / budgeted MTA COM UIA (skip if message pump is blocked!)
+                    if !target_responsive {
+                        return (
+                            Err(anyhow!(
+                                "Skipped COM UIA because HWND 0x{:X} UI message pump is blocked",
+                                target_hwnd
+                            )),
+                            elapsed_us(t0),
+                        );
+                    }
                     let r = self
                         .uia
                         .snapshot(uia_opts, hard_timeout)
@@ -1100,13 +1149,20 @@ impl CubitEngine {
                 } else {
                     selector.hwnd.unwrap_or(0)
                 };
+                if root != 0 && !crate::introspect::windows::is_window_responsive(root, 20) {
+                    warnings.push(format!(
+                        "Warning: target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (check sibling processes for held locks)",
+                        root
+                    ));
+                }
                 if let Some(unocc) = self.maybe_unocclude_point(root, center)? {
                     warnings.push(unocc);
                 }
                 // Re-read live center if auto_unocclude shifted/restored the window!
                 let final_pt = if node.hwnd != 0 {
-                    self.win32_fast
-                        .resolve_ref(node.ref_id.as_deref().unwrap_or(""))
+                    node.ref_id
+                        .as_deref()
+                        .and_then(|rid| self.win32_fast.resolve_ref(rid))
                         .map(|r| r.center)
                         .unwrap_or(center)
                 } else {
@@ -1122,13 +1178,24 @@ impl CubitEngine {
                 ))
             }
             ActionTarget::Ref(ref_id) => {
-                // Tier-0 Win32 fast ref lookup (~2us!) first, then COM UIA ref lookup.
-                if let Some(fast) = self.win32_fast.resolve_ref(ref_id) {
+                // Check `win32_fast`'s active generation first (~2us):
+                // - If found and alive, use it.
+                // - If found in the latest generation but its HWND closed (e.g. dismissed modal/popup),
+                //   fail explicitly instead of mis-clicking an unrelated `@eN` from an older turn!
+                // - If absent from `win32_fast`'s active generation, resolve via `uia` (`uia_island` or pure UIA).
+                if let Some(fast_res) = self.win32_fast.resolve_ref_latest_checked(ref_id) {
+                    let fast = fast_res?;
                     let mut warnings = Vec::new();
                     if !fast.is_enabled {
                         warnings.push(format!("Warning: target {} \"{}\" is DISABLED", fast.ref_id, fast.name));
                     }
                     if let Some((root_hwnd, _, _)) = crate::introspect::windows::window_root_identity(fast.hwnd) {
+                        if !crate::introspect::windows::is_window_responsive(root_hwnd, 20) {
+                            warnings.push(format!(
+                                "Warning: target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (check sibling processes for held locks)",
+                                root_hwnd
+                            ));
+                        }
                         if let Some(unocc) = self.maybe_unocclude_point(root_hwnd, fast.center)? {
                             warnings.push(unocc);
                         }
@@ -1141,45 +1208,52 @@ impl CubitEngine {
                     return Ok((fast.center, note));
                 }
 
-                let resolved = self.uia.resolve_ref(ref_id, 500)?;
-                let mut warnings = Vec::new();
-                if !resolved.is_enabled {
-                    warnings.push(format!("Warning: target {} \"{}\" is DISABLED", resolved.ref_id, resolved.name));
-                }
-                if resolved.is_offscreen {
-                    // Best-effort scroll into view before clicking!
-                    let _ = self.uia.execute_pattern(
-                        UiaPatternAction::ScrollIntoView {
-                            ref_id: resolved.ref_id.clone(),
-                        },
-                        300,
-                    );
-                }
-                if resolved.hwnd != 0 {
-                    if let Some(unocc) = self.maybe_unocclude_point(resolved.hwnd, resolved.center)? {
-                        warnings.push(unocc);
+                if let Ok(resolved) = self.uia.resolve_ref(ref_id, 500) {
+                    let mut warnings = Vec::new();
+                    if !resolved.is_enabled {
+                        warnings.push(format!("Warning: target {} \"{}\" is DISABLED", resolved.ref_id, resolved.name));
                     }
+                    if resolved.is_offscreen {
+                        let _ = self.uia.execute_pattern(
+                            UiaPatternAction::ScrollIntoView {
+                                ref_id: resolved.ref_id.clone(),
+                            },
+                            300,
+                        );
+                    }
+                    if resolved.hwnd != 0 {
+                        if let Some(unocc) = self.maybe_unocclude_point(resolved.hwnd, resolved.center)? {
+                            warnings.push(unocc);
+                        }
+                    }
+                    let note = if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings.join("; "))
+                    };
+                    return Ok((resolved.center, note));
                 }
-                let note = if warnings.is_empty() {
-                    None
-                } else {
-                    Some(warnings.join("; "))
-                };
-                Ok((resolved.center, note))
+
+                Err(anyhow!(
+                    "Unknown or expired element ref '{ref_id}' (run observe or observe_workspace to refresh)"
+                ))
             }
         }
     }
 
     fn resolve_ref_hwnd(&self, ref_id: &str) -> Result<u64> {
-        if let Some(fast) = self.win32_fast.resolve_ref(ref_id) {
-            return Ok(fast.hwnd);
+        if let Some(fast_res) = self.win32_fast.resolve_ref_latest_checked(ref_id) {
+            return Ok(fast_res?.hwnd);
         }
-        let r = self.uia.resolve_ref(ref_id, 500)?;
-        if r.hwnd != 0 {
-            Ok(r.hwnd)
-        } else {
-            Ok(get_foreground_window().map(|w| w.hwnd).unwrap_or(0))
+        if let Ok(r) = self.uia.resolve_ref(ref_id, 500) {
+            if r.hwnd != 0 {
+                return Ok(r.hwnd);
+            }
+            return Ok(get_foreground_window().map(|w| w.hwnd).unwrap_or(0));
         }
+        Err(anyhow!(
+            "Unknown or expired element ref '{ref_id}' (run observe or observe_workspace to refresh)"
+        ))
     }
 
     /// Executes a batch of actions sequentially without capturing a final screenshot.
@@ -1230,6 +1304,18 @@ impl CubitEngine {
                 let (pt, warn) = self.resolve_action_target(target)?;
                 let n = self.input.move_mouse(pt, *duration_ms)?;
                 Ok((Some(pt), merge_notes(warn, n)))
+            })()),
+            Action::Hover { target, dwell_ms } => finish("hover", (|| {
+                let (pt, warn) = self.resolve_action_target(target)?;
+                let n1 = self.input.move_mouse(pt, 18)?;
+                // Gentle 1px micro-motion triggers Win32 TrackMouseEvent(TME_HOVER) & native tooltips reliably.
+                precise_sleep(Duration::from_millis(8));
+                let _ = self.input.move_mouse(Point::new(pt.x + 1, pt.y), 0)?;
+                let _ = self.input.move_mouse(pt, 0)?;
+                if *dwell_ms > 0 {
+                    precise_sleep(Duration::from_millis((*dwell_ms).min(3000)));
+                }
+                Ok((Some(pt), merge_notes(warn, n1)))
             })()),
             Action::Click {
                 target,
@@ -1557,11 +1643,14 @@ impl CubitEngine {
                     pt_out = Some(pt);
                     let cn = self.input.click(pt, crate::types::MouseButton::Left, 1, 0)?;
                     note = merge_notes(warn, cn);
-                    precise_sleep(Duration::from_millis(4));
+                    // Allow cross-process WM_MOUSEACTIVATE + WM_SETFOCUS to settle before Ctrl+A / typing.
+                    precise_sleep(Duration::from_millis(12));
                 }
                 if *clear_first {
                     let _ = self.input.press_key_chord("Ctrl+A", 1)?;
+                    precise_sleep(Duration::from_millis(3));
                     let _ = self.input.press_key_chord("Backspace", 1)?;
+                    precise_sleep(Duration::from_millis(2));
                 }
                 let tn = self.input.type_text(text, *delay_ms)?;
                 Ok((pt_out, merge_notes(note, tn)))
@@ -1947,6 +2036,504 @@ impl CubitEngine {
     pub fn quick_capture_hash(&self, rect: Rect) -> Result<u64> {
         let f = self.capture.capture_rect(rect)?;
         Ok(fast_frame_hash(&f.bgra))
+    }
+
+    /// Multi-process / multi-window causal workspace observer:
+    /// Introspects ALL matching / authorized windows across separate processes into one unified
+    /// `@e1..@eN` reference namespace, computes cross-process causal deltas against the previous
+    /// workspace snapshot, and optionally renders a multi-window Set-of-Marks contact sheet!
+    pub fn observe_workspace(&self, opts: &WorkspaceObserveOptions) -> Result<WorkspaceObserveResult> {
+        let start = Instant::now();
+        let mut diagnostics = Diagnostics {
+            no_op_streak: self.no_op_streak.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+
+        let all_wins = list_windows();
+        let has_explicit_filter = !opts.pids.is_empty()
+            || !opts.process_names.is_empty()
+            || !opts.title_patterns.is_empty();
+        let has_guardrails = self.input.has_explicit_guardrails();
+
+        let pnames_lower: Vec<String> = opts
+            .process_names
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let titles_lower: Vec<String> = opts
+            .title_patterns
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        let mut matched_wins: Vec<WindowInfo> = Vec::new();
+        for w in all_wins {
+            // Skip transient system popup windows (`#32768`, `ComboLBox`, `tooltips_class32`);
+            // `win32_fast` already surfaces their items directly inside their owner window!
+            if crate::introspect::windows::is_transient_popup_window_hwnd(w.hwnd) {
+                continue;
+            }
+            if has_explicit_filter {
+                let pid_m = opts.pids.contains(&w.pid);
+                let pn_m = !pnames_lower.is_empty()
+                    && pnames_lower
+                        .iter()
+                        .any(|q| !q.is_empty() && w.process_name.to_ascii_lowercase().contains(q));
+                let tt_m = !titles_lower.is_empty()
+                    && titles_lower
+                        .iter()
+                        .any(|q| !q.is_empty() && w.title.to_ascii_lowercase().contains(q));
+                if !(pid_m || pn_m || tt_m) {
+                    continue;
+                }
+                if opts.authorized_only && has_guardrails {
+                    if self
+                        .input
+                        .enforce_window_authorized(w.hwnd, "observe_workspace")
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                matched_wins.push(w);
+            } else if opts.authorized_only && has_guardrails {
+                if self
+                    .input
+                    .enforce_window_authorized(w.hwnd, "observe_workspace")
+                    .is_ok()
+                {
+                    matched_wins.push(w);
+                }
+            } else if matched_wins.len() < 6 {
+                matched_wins.push(w);
+            }
+        }
+
+        let unique_pids: HashSet<u32> = matched_wins.iter().map(|w| w.pid).collect();
+        let process_count = unique_pids.len();
+
+        let mut next_ref = 1usize;
+        self.win32_fast.begin_generation();
+        let mut first_uia = true;
+        let max_nodes = opts.max_nodes_per_window.clamp(15, 600);
+
+        let mut prev_map = self.last_workspace_ax.lock();
+        let mut next_map: HashMap<u64, (WindowInfo, AxTreeSnapshot)> =
+            HashMap::with_capacity(matched_wins.len());
+
+        let cur_hwnd_set: HashSet<u64> = matched_wins.iter().map(|w| w.hwnd).collect();
+        let mut closed_windows = Vec::new();
+        let mut causal_summary = Vec::new();
+
+        for (old_hwnd, (old_w, _)) in prev_map.iter() {
+            if !cur_hwnd_set.contains(old_hwnd) {
+                let desc = format!(
+                    "0x{:X} pid={} [{}] \"{}\"",
+                    old_w.hwnd, old_w.pid, old_w.process_name, old_w.title
+                );
+                closed_windows.push(desc.clone());
+                causal_summary.push(format!("[CLOSED] {desc}"));
+            }
+        }
+
+        let mut new_windows = Vec::new();
+        let mut entries = Vec::with_capacity(matched_wins.len());
+        let mut contact_tiles: Vec<(RawFrame, String)> = Vec::new();
+        let mut any_changed = !closed_windows.is_empty();
+
+        for w in matched_wins {
+            if w.is_hung {
+                diagnostics.target_window_hung = true;
+                diagnostics.warnings.push(format!(
+                    "Window 0x{:X} pid={} \"{}\" appears HUNG (IsHungAppWindow=true)",
+                    w.hwnd, w.pid, w.title
+                ));
+            }
+            if w.is_elevated == Some(true) && !self.self_elevated {
+                diagnostics.target_window_elevated = true;
+            }
+
+            let mut snap_opt: Option<(AxTreeSnapshot, String)> = None;
+            let mut cur_pump_blocked = w.is_hung;
+            if !w.is_minimized {
+                let force_fast = matches!(opts.introspect_mode, IntrospectMode::Win32Fast);
+                if matches!(opts.introspect_mode, IntrospectMode::Auto | IntrospectMode::Win32Fast) {
+                    if let Ok(Some((mut snap, islands, nr))) = self.win32_fast.try_snapshot_with_offset(
+                        w.hwnd,
+                        max_nodes,
+                        opts.include_offscreen,
+                        force_fast,
+                        next_ref,
+                        true,
+                    ) {
+                        next_ref = nr;
+                        let pump_blocked = snap
+                            .nodes
+                            .first()
+                            .and_then(|n| n.expand_state.as_deref())
+                            == Some("message_pump:blocked");
+                        cur_pump_blocked |= pump_blocked;
+                        let mut btag = if pump_blocked {
+                            String::from("win32_fast(pump_blocked)")
+                        } else {
+                            String::from("win32_fast")
+                        };
+                        if !pump_blocked
+                            && !force_fast
+                            && !islands.is_empty()
+                            && snap.nodes.len() < max_nodes as usize
+                        {
+                            for isl_hwnd in islands {
+                                let rem = (max_nodes as usize)
+                                    .saturating_sub(snap.nodes.len())
+                                    .max(10) as u32;
+                                if let Ok(isl_snap) = self.uia.snapshot(
+                                    UiaQueryOptions {
+                                        root_hwnd: isl_hwnd,
+                                        max_depth: 8,
+                                        max_nodes: rem,
+                                        budget_ms: 50,
+                                        include_offscreen: opts.include_offscreen,
+                                        start_ref_index: next_ref,
+                                        merge_generation: !first_uia,
+                                    },
+                                    250,
+                                ) {
+                                    first_uia = false;
+                                    for mut n in isl_snap.nodes {
+                                        if n.ref_id.is_some() {
+                                            next_ref += 1;
+                                        }
+                                        n.depth = n.depth.saturating_add(1);
+                                        snap.nodes.push(n);
+                                    }
+                                    btag = String::from("win32_fast+uia_island");
+                                }
+                            }
+                        }
+                        snap_opt = Some((snap, btag));
+                    }
+                }
+                if snap_opt.is_none()
+                    && !cur_pump_blocked
+                    && !matches!(opts.introspect_mode, IntrospectMode::Win32Fast)
+                    && crate::introspect::windows::is_window_responsive(w.hwnd, 25)
+                {
+                    if let Ok(snap) = self.uia.snapshot(
+                        UiaQueryOptions {
+                            root_hwnd: w.hwnd,
+                            max_depth: 8,
+                            max_nodes,
+                            budget_ms: 60,
+                            include_offscreen: opts.include_offscreen,
+                            start_ref_index: next_ref,
+                            merge_generation: !first_uia,
+                        },
+                        300,
+                    ) {
+                        first_uia = false;
+                        let added_refs = snap.nodes.iter().filter(|n| n.ref_id.is_some()).count();
+                        next_ref += added_refs;
+                        snap_opt = Some((snap, "uia".into()));
+                    }
+                } else if snap_opt.is_none() {
+                    cur_pump_blocked = true;
+                }
+            }
+
+            if cur_pump_blocked && !w.is_hung {
+                diagnostics.target_window_hung = true;
+                diagnostics.warnings.push(format!(
+                    "Window 0x{:X} pid={} \"{}\" UI message pump is BLOCKED/UNRESPONSIVE (inspected via zero-message kernel mode)",
+                    w.hwnd, w.pid, w.title
+                ));
+            }
+
+            let (snap, backend) = snap_opt.unwrap_or_else(|| {
+                (
+                    AxTreeSnapshot {
+                        generation: 0,
+                        root_hwnd: w.hwnd,
+                        root_title: w.title.clone(),
+                        nodes: Vec::new(),
+                        total_visited: 0,
+                        truncated: false,
+                        elapsed_us: 0,
+                    },
+                    if w.is_minimized {
+                        "minimized".into()
+                    } else if w.is_hung {
+                        "hung".into()
+                    } else {
+                        "none".into()
+                    },
+                )
+            });
+
+            let prev_entry = prev_map.get(&w.hwnd);
+            let is_new = prev_entry.is_none();
+            let mut delta_highlights = Vec::new();
+            let mut win_changed = is_new;
+
+            if is_new {
+                let desc = format!(
+                    "0x{:X} pid={} [{}] \"{}\"",
+                    w.hwnd, w.pid, w.process_name, w.title
+                );
+                new_windows.push(desc.clone());
+                causal_summary.push(format!("[NEW] {desc} ({} nodes)", snap.nodes.len()));
+            } else if let Some((prev_w, prev_snap)) = prev_entry {
+                if prev_w.title != w.title {
+                    delta_highlights.push(format!("title \"{}\" -> \"{}\"", prev_w.title, w.title));
+                }
+                if prev_w.is_minimized != w.is_minimized {
+                    delta_highlights.push(format!("minimized {} -> {}", prev_w.is_minimized, w.is_minimized));
+                }
+                if prev_w.is_foreground != w.is_foreground && w.is_foreground {
+                    delta_highlights.push("gained *FOREGROUND*".into());
+                }
+                if prev_w.rect != w.rect {
+                    delta_highlights.push(format!(
+                        "moved/resized ({},{}) {}x{} -> ({},{}) {}x{}",
+                        prev_w.rect.x,
+                        prev_w.rect.y,
+                        prev_w.rect.width,
+                        prev_w.rect.height,
+                        w.rect.x,
+                        w.rect.y,
+                        w.rect.width,
+                        w.rect.height
+                    ));
+                }
+                let prev_blocked = prev_snap
+                    .nodes
+                    .first()
+                    .and_then(|n| n.expand_state.as_deref())
+                    == Some("message_pump:blocked");
+                if !prev_blocked && cur_pump_blocked {
+                    delta_highlights.push("UI MESSAGE PUMP BLOCKED (deadlock / sync wait)".into());
+                } else if prev_blocked && !cur_pump_blocked {
+                    delta_highlights.push("UI MESSAGE PUMP UNBLOCKED (responsive)".into());
+                }
+                summarize_node_deltas(prev_snap, &snap, &mut delta_highlights);
+                if !delta_highlights.is_empty() {
+                    win_changed = true;
+                    causal_summary.push(format!(
+                        "[PID {} 0x{:X} \"{}\"] {}",
+                        w.pid,
+                        w.hwnd,
+                        w.title,
+                        delta_highlights.join(" | ")
+                    ));
+                }
+            }
+            any_changed |= win_changed;
+
+            let ax_text = match opts.ax_format {
+                AxFormat::Diff => match prev_entry {
+                    Some((_, prev_snap)) => format_ax_diff(prev_snap, &snap),
+                    None => format_ax_compact(&snap),
+                },
+                AxFormat::Digest => {
+                    format_eval_digest(prev_entry.map(|(_, ps)| ps), &snap)
+                }
+                AxFormat::Compact | AxFormat::Json => format_ax_compact(&snap),
+            };
+
+            if opts.include_contact_sheet && !w.is_minimized && !w.rect.is_empty() {
+                // Never call PrintWindow (WM_PRINT) on an unresponsive/deadlocked HWND; use DWM desktop capture!
+                let frame_res = if !cur_pump_blocked {
+                    self.capture
+                        .capture_window_occluded(w.hwnd, w.rect)
+                        .or_else(|_| self.capture.capture_rect(w.rect))
+                } else {
+                    self.capture.capture_rect(w.rect)
+                };
+                if let Ok(mut frame) = frame_res {
+                    draw_som_overlay(
+                        &mut frame.bgra,
+                        frame.width,
+                        frame.height,
+                        frame.rect,
+                        &snap.nodes,
+                    );
+                    let label = format!("PID {} 0x{:X} {}", w.pid, w.hwnd, w.title);
+                    contact_tiles.push((frame, label));
+                }
+            }
+
+            next_map.insert(w.hwnd, (w.clone(), snap));
+            entries.push(WorkspaceWindowEntry {
+                window: w,
+                changed: win_changed,
+                is_new,
+                introspect_backend: backend,
+                ax_text,
+                delta_highlights,
+            });
+        }
+
+        *prev_map = next_map;
+        drop(prev_map);
+
+        let contact_sheet = if opts.include_contact_sheet && !contact_tiles.is_empty() {
+            compose_contact_sheet(&contact_tiles, 0, opts.max_width)
+                .ok()
+                .and_then(|sheet_frame| {
+                    encode_frame(&sheet_frame, ImageFormat::Jpeg, 80, opts.max_width).ok()
+                })
+        } else {
+            None
+        };
+
+        let cursor = get_cursor_state();
+        if let Some(clip) = cursor.clip_rect {
+            diagnostics.warnings.push(format!(
+                "OS cursor is confined by ClipCursor to ({},{} {}x{})",
+                clip.x, clip.y, clip.width, clip.height
+            ));
+        }
+        let events = if opts.include_events {
+            self.events.drain_recent(40)
+        } else {
+            Vec::new()
+        };
+
+        Ok(WorkspaceObserveResult {
+            timestamp_ms: now_unix_ms(),
+            process_count,
+            window_count: entries.len(),
+            any_changed,
+            new_windows,
+            closed_windows,
+            causal_summary,
+            windows: entries,
+            cursor,
+            events,
+            contact_sheet,
+            diagnostics,
+            elapsed_us: elapsed_us(start),
+        })
+    }
+
+    /// Compound cross-process agentic step:
+    /// Executes 1..N actions, waits for event-driven visual/WinEvent settlement across the desktop,
+    /// and immediately snapshots ALL tracked processes, returning cross-application causal diffs!
+    pub fn step_workspace(&self, req: &WorkspaceStepRequest) -> Result<WorkspaceStepResult> {
+        let pre_event_seq = self.events.current_seq();
+        let _ = self.capture.poll_change(None, 0);
+
+        let actions = self.execute_actions(&req.actions);
+        let (settled, observed_change, _, _) =
+            self.wait_until_settled(None, pre_event_seq, &req.settle);
+
+        let mut observation = self.observe_workspace(&req.workspace)?;
+        let workspace_changed = observed_change || observation.any_changed;
+
+        if !req.actions.is_empty() {
+            if workspace_changed {
+                self.no_op_streak.store(0, Ordering::Relaxed);
+                observation.diagnostics.no_op_streak = 0;
+            } else {
+                let streak = self.no_op_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                observation.diagnostics.no_op_streak = streak;
+                if streak >= 2 {
+                    observation.diagnostics.warnings.push(format!(
+                        "WORKSPACE STALL WARNING: {} consecutive steps produced zero changes across all {} tracked windows/processes. Check whether a sibling process holds a state lock, a tooltip/hover or right-click is required, or COM/IPC rejected the action while busy.",
+                        streak, observation.window_count
+                    ));
+                }
+            }
+        }
+
+        for a in &actions {
+            if !a.ok {
+                if let Some(note) = &a.note {
+                    observation
+                        .diagnostics
+                        .warnings
+                        .push(format!("Action #{} ({}) failed: {}", a.index, a.action, note));
+                }
+            }
+        }
+
+        Ok(WorkspaceStepResult {
+            actions,
+            settled,
+            workspace_changed,
+            observation,
+        })
+    }
+}
+
+/// Extracts concise, high-signal semantic deltas between two snapshots of the same window
+/// (matching controls by stable `(control_type, automation_id, class_name)` identity rather than `@eN`).
+fn summarize_node_deltas(prev: &AxTreeSnapshot, cur: &AxTreeSnapshot, out: &mut Vec<String>) {
+    let key_of = |n: &AxNode, idx: usize| -> String {
+        if !n.automation_id.is_empty() {
+            format!("{}:#{}", n.control_type, n.automation_id)
+        } else if !n.name.is_empty() && n.control_type != "Text" {
+            format!("{}:\"{}\"", n.control_type, n.name)
+        } else {
+            format!("{}:{}@{}", n.control_type, n.class_name, idx)
+        }
+    };
+
+    let mut prev_by_key: HashMap<String, &AxNode> = HashMap::with_capacity(prev.nodes.len());
+    for (i, n) in prev.nodes.iter().enumerate().skip(1) {
+        prev_by_key.insert(key_of(n, i), n);
+    }
+
+    let mut cur_keys: HashSet<String> = HashSet::with_capacity(cur.nodes.len());
+    for (i, n) in cur.nodes.iter().enumerate().skip(1) {
+        let k = key_of(n, i);
+        cur_keys.insert(k.clone());
+        if out.len() >= 10 {
+            continue;
+        }
+        match prev_by_key.get(&k) {
+            None => {
+                let tag = n.ref_id.as_deref().unwrap_or("");
+                out.push(format!("+ {} {} \"{}\"", tag, n.control_type, n.name));
+            }
+            Some(pn) => {
+                let tag = n.ref_id.as_deref().unwrap_or("");
+                if pn.name != n.name {
+                    out.push(format!("~ {} {} \"{}\" -> \"{}\"", tag, n.control_type, pn.name, n.name));
+                }
+                if pn.value != n.value {
+                    out.push(format!("~ {} {} val {:?} -> {:?}", tag, n.control_type, pn.value, n.value));
+                }
+                if pn.is_enabled != n.is_enabled {
+                    out.push(format!(
+                        "~ {} {} \"{}\" {}",
+                        tag,
+                        n.control_type,
+                        n.name,
+                        if n.is_enabled { "ENABLED" } else { "DISABLED" }
+                    ));
+                }
+                if pn.toggle_state != n.toggle_state {
+                    out.push(format!(
+                        "~ {} {} \"{}\" toggle {:?} -> {:?}",
+                        tag, n.control_type, n.name, pn.toggle_state, n.toggle_state
+                    ));
+                }
+                if pn.is_selected != n.is_selected && n.is_selected == Some(true) {
+                    out.push(format!("~ {} {} \"{}\" *SELECTED*", tag, n.control_type, n.name));
+                }
+            }
+        }
+    }
+
+    for (i, pn) in prev.nodes.iter().enumerate().skip(1) {
+        if out.len() >= 10 {
+            break;
+        }
+        let k = key_of(pn, i);
+        if !cur_keys.contains(&k) {
+            out.push(format!("- {} \"{}\"", pn.control_type, pn.name));
+        }
     }
 }
 

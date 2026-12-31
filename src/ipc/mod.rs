@@ -3,10 +3,11 @@ pub mod pipe_server;
 
 use crate::bench::run_benchmark;
 use crate::engine::CubitEngine;
+use crate::mystery_lab::{launch_mystery_session, query_mystery_status, stop_mystery_session};
 use crate::script::ScriptRequest;
 use crate::types::{
     Action, BurstCaptureOptions, GuardrailsConfig, ObserveOptions, ObserveTarget, Point,
-    StepRequest, WaitCondition,
+    StepRequest, WaitCondition, WorkspaceObserveOptions, WorkspaceStepRequest,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,18 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
         "step" => {
             let req: StepRequest = serde_json::from_value(params)?;
             Ok(serde_json::to_value(engine.step(&req)?)?)
+        }
+        "observe_workspace" => {
+            let opts: WorkspaceObserveOptions = if params.is_null() {
+                WorkspaceObserveOptions::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.observe_workspace(&opts)?)?)
+        }
+        "step_workspace" => {
+            let req: WorkspaceStepRequest = serde_json::from_value(params)?;
+            Ok(serde_json::to_value(engine.step_workspace(&req)?)?)
         }
         "run_script" => {
             let req: ScriptRequest = serde_json::from_value(params)?;
@@ -148,6 +161,25 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
             let cfg: GuardrailsConfig = serde_json::from_value(params)?;
             engine.set_guardrails(cfg.clone());
             Ok(serde_json::to_value(cfg)?)
+        }
+        "launch_mystery" => {
+            let level = params.get("level").and_then(|v| v.as_u64()).unwrap_or(3) as u8;
+            Ok(serde_json::to_value(launch_mystery_session(level)?)?)
+        }
+        "mystery_status" => {
+            let bus = params
+                .get("bus")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("mystery_status requires 'bus'"))?;
+            Ok(serde_json::to_value(query_mystery_status(bus)?)?)
+        }
+        "mystery_stop" => {
+            let bus = params
+                .get("bus")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("mystery_stop requires 'bus'"))?;
+            stop_mystery_session(bus)?;
+            Ok(json!({ "stopped": true }))
         }
         "benchmark" => {
             let iterations = params
