@@ -1425,6 +1425,18 @@ pub struct GuardrailsConfig {
     /// the target point (never activates/clicks unauthorized windows).
     #[serde(default)]
     pub auto_unocclude: bool,
+    /// If true, blocks OS shell-escape keyboard chords (`Win+*`, `Ctrl+Esc`, `Ctrl+Shift+Esc`,
+    /// `Alt+Tab`, `Alt+Esc`, `Alt+F4`, `Alt+Space`) even when an authorized window has focus.
+    #[serde(default)]
+    pub block_os_shortcuts: bool,
+    /// If true, restricts read-only observation (`observe`, `watch`, `ocr`, `capture_burst`,
+    /// `pixel_probe`, `inspect_*`, `list_windows`, `events`) strictly to authorized windows/PIDs.
+    #[serde(default)]
+    pub restrict_observe_to_authorized: bool,
+    /// One-way latch: when true, guardrails are permanently immutable for the daemon's lifetime
+    /// (any `set_guardrails` RPC/CLI attempt is rejected until the daemon is restarted).
+    #[serde(default)]
+    pub locked: bool,
     /// Whether the emergency kill switch is currently tripped.
     #[serde(default)]
     pub kill_switch_tripped: bool,
@@ -1446,6 +1458,9 @@ impl Default for GuardrailsConfig {
             abort_on_user_mouse_move: false,
             user_move_threshold_px: default_takeover_px(),
             auto_unocclude: false,
+            block_os_shortcuts: false,
+            restrict_observe_to_authorized: false,
+            locked: false,
             kill_switch_tripped: false,
         }
     }

@@ -284,15 +284,68 @@ impl CubitEngine {
     }
 
     pub fn list_windows(&self) -> Vec<WindowInfo> {
-        list_windows()
+        let all = list_windows();
+        let cfg = self.input.get_guardrails();
+        if cfg.restrict_observe_to_authorized && self.input.has_explicit_guardrails() {
+            all.into_iter()
+                .filter(|w| self.input.is_hwnd_authorized(w.hwnd))
+                .collect()
+        } else {
+            all
+        }
     }
 
     pub fn get_guardrails(&self) -> GuardrailsConfig {
         self.input.get_guardrails()
     }
 
+    pub fn is_guardrails_locked(&self) -> bool {
+        self.input.is_guardrails_locked()
+    }
+
+    pub fn lock_guardrails(&self) {
+        self.input.lock_guardrails();
+    }
+
+    pub fn try_set_guardrails(&self, cfg: GuardrailsConfig) -> Result<GuardrailsConfig> {
+        self.input.set_guardrails(cfg)
+    }
+
     pub fn set_guardrails(&self, cfg: GuardrailsConfig) {
-        self.input.set_guardrails(cfg);
+        let _ = self.input.set_guardrails(cfg);
+    }
+
+    fn enforce_observe_authorized(
+        &self,
+        target: &ObserveTarget,
+        resolved_hwnd: u64,
+        action_label: &str,
+    ) -> Result<()> {
+        let cfg = self.input.get_guardrails();
+        if !cfg.restrict_observe_to_authorized || !self.input.has_explicit_guardrails() {
+            return Ok(());
+        }
+        if matches!(
+            target,
+            ObserveTarget::Desktop | ObserveTarget::Monitor { .. } | ObserveTarget::Rect { .. }
+        ) {
+            return Err(anyhow!(
+                "Guardrail blocked {action_label}: desktop/monitor/raw-rect observation is disabled (restrict_observe_to_authorized=true)"
+            ));
+        }
+        let _ = self.input.enforce_window_authorized(resolved_hwnd, action_label)?;
+        Ok(())
+    }
+
+    fn filter_events_if_restricted(&self, events: Vec<DesktopEvent>) -> Vec<DesktopEvent> {
+        let cfg = self.input.get_guardrails();
+        if !cfg.restrict_observe_to_authorized || !self.input.has_explicit_guardrails() {
+            return events;
+        }
+        events
+            .into_iter()
+            .filter(|e| self.input.is_pid_authorized(e.pid) || self.input.is_hwnd_authorized(e.hwnd))
+            .collect()
     }
 
     pub fn recent_events(&self, limit: usize, clear: bool) -> Vec<DesktopEvent> {
@@ -300,24 +353,44 @@ impl CubitEngine {
         if clear {
             self.events.clear();
         }
-        evs
+        self.filter_events_if_restricted(evs)
     }
 
     pub fn probe_pixel(&self, x: i32, y: i32) -> Result<PixelProbeResult> {
+        let cfg = self.input.get_guardrails();
+        if cfg.restrict_observe_to_authorized && self.input.has_explicit_guardrails() {
+            let hwnd = crate::introspect::windows::auth_info_at_point(Point::new(x, y))
+                .map(|i| i.root_hwnd)
+                .unwrap_or(0);
+            let _ = self.input.enforce_window_authorized(hwnd, "pixel_probe")?;
+        }
         self.capture.probe_pixel(x, y)
     }
 
     pub fn inspect_point(&self, pt: Point) -> Result<ElementInspection> {
+        let cfg = self.input.get_guardrails();
+        if cfg.restrict_observe_to_authorized && self.input.has_explicit_guardrails() {
+            let hwnd = crate::introspect::windows::auth_info_at_point(pt)
+                .map(|i| i.root_hwnd)
+                .unwrap_or(0);
+            let _ = self.input.enforce_window_authorized(hwnd, "inspect_point")?;
+        }
         self.uia.inspect_point(pt, 800)
     }
 
     pub fn inspect_ref(&self, ref_id: &str) -> Result<ElementInspection> {
+        let cfg = self.input.get_guardrails();
+        if cfg.restrict_observe_to_authorized && self.input.has_explicit_guardrails() {
+            let hwnd = self.resolve_ref_hwnd(ref_id)?;
+            let _ = self.input.enforce_window_authorized(hwnd, "inspect_ref")?;
+        }
         self.uia.inspect_ref(ref_id, 800)
     }
 
     /// Runs native Windows OCR on the requested target (active window, monitor, desktop, or rect).
     pub fn ocr_target(&self, target: &ObserveTarget, occluded: bool) -> Result<OcrResult> {
         let resolved = resolve_observe_target(target, &self.uia)?;
+        self.enforce_observe_authorized(target, resolved.target_hwnd, "ocr")?;
         let frame = if occluded && resolved.target_hwnd != 0 {
             self.capture
                 .capture_window_occluded(resolved.target_hwnd, resolved.capture_rect)?
@@ -330,6 +403,7 @@ impl CubitEngine {
     /// Multi-frame burst / sequence capture with frame skipping, change-only filtering, and contact sheets.
     pub fn capture_burst(&self, opts: &BurstCaptureOptions) -> Result<BurstCaptureResult> {
         let resolved = resolve_observe_target(&opts.target, &self.uia)?;
+        self.enforce_observe_authorized(&opts.target, resolved.target_hwnd, "capture_burst")?;
         let occluded_hwnd = if opts.capture_occluded_window && resolved.target_hwnd != 0 {
             Some(resolved.target_hwnd)
         } else {
@@ -390,6 +464,7 @@ impl CubitEngine {
         };
 
         let resolved = resolve_observe_target(&opts.target, &self.uia)?;
+        self.enforce_observe_authorized(&opts.target, resolved.target_hwnd, "observe")?;
         let capture_rect = resolved.capture_rect;
         let target_hwnd = resolved.target_hwnd;
         let active_window = resolved.target_window.clone();
@@ -858,7 +933,7 @@ impl CubitEngine {
         };
 
         let events = if opts.include_events {
-            self.events.drain_recent(40)
+            self.filter_events_if_restricted(self.events.drain_recent(40))
         } else {
             Vec::new()
         };
@@ -875,7 +950,7 @@ impl CubitEngine {
             );
         }
         let (monitors, windows) = if opts.include_windows {
-            (Some(list_monitors()), Some(list_windows()))
+            (Some(list_monitors()), Some(self.list_windows()))
         } else {
             (None, None)
         };
@@ -2444,6 +2519,7 @@ impl CubitEngine {
     pub fn watch(&self, req: &WatchRequest) -> Result<WatchResult> {
         let total_start = Instant::now();
         let resolved = resolve_observe_target(&req.target, &self.uia)?;
+        self.enforce_observe_authorized(&req.target, resolved.target_hwnd, "watch")?;
         let target_hwnd = resolved.target_hwnd;
         let window_rect = resolved.capture_rect;
         let eff_crop = resolve_effective_ocr_crop(req.ocr_crop, req.ocr_crop_norm, window_rect);
@@ -2806,6 +2882,8 @@ impl CubitEngine {
         let pre_ax_sig = self.last_ax_sig.load(Ordering::Relaxed);
 
         let resolved_target = resolve_observe_target(&req.observe.target, &self.uia).ok();
+        let target_hwnd_pre = resolved_target.as_ref().map(|r| r.target_hwnd).unwrap_or(0);
+        self.enforce_observe_authorized(&req.observe.target, target_hwnd_pre, "step")?;
         let window_rect = resolved_target.as_ref().map(|r| r.capture_rect);
         let eff_crop = window_rect.and_then(|wr| req.observe.effective_ocr_crop(wr));
         // Scope settlement strictly to `effective_ocr_crop` when provided (for BOTH DXGI and occluded PrintWindow)
@@ -3029,6 +3107,8 @@ impl CubitEngine {
             .map(|s| s.to_ascii_lowercase())
             .collect();
 
+        let strict_obs = gcfg.restrict_observe_to_authorized && has_guardrails;
+        let force_authorized_only = opts.authorized_only || strict_obs;
         let vd_rect = crate::dpi::virtual_desktop_rect();
         let mut matched_wins: Vec<WindowInfo> = Vec::new();
         for w in all_wins {
@@ -3058,7 +3138,7 @@ impl CubitEngine {
                 if !(pid_m || pn_m || tt_m) {
                     continue;
                 }
-                if opts.authorized_only && has_guardrails {
+                if force_authorized_only && has_guardrails {
                     if self
                         .input
                         .enforce_window_authorized(w.hwnd, "observe_workspace")
@@ -3068,7 +3148,7 @@ impl CubitEngine {
                     }
                 }
                 matched_wins.push(w);
-            } else if opts.authorized_only && has_guardrails {
+            } else if force_authorized_only && has_guardrails {
                 if self
                     .input
                     .enforce_window_authorized(w.hwnd, "observe_workspace")
@@ -3484,7 +3564,7 @@ impl CubitEngine {
         };
 
         let events = if opts.include_events {
-            self.events.drain_recent(40)
+            self.filter_events_if_restricted(self.events.drain_recent(40))
         } else {
             Vec::new()
         };

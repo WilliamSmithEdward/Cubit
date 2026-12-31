@@ -858,6 +858,26 @@ pub fn recognize_frame_incremental(
     Ok((res, cache))
 }
 
+/// Strips ASCII control characters and Unicode bidi/zero-width spoofing codepoints from
+/// untrusted screen-captured OCR text before returning it to an agent.
+pub fn sanitize_ocr_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            if (u <= 0x1F && c != '\n' && c != '\t') || u == 0x7F {
+                return false;
+            }
+            if matches!(
+                u,
+                0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+            ) {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Runs native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`) directly on a captured BGRA frame,
 /// caching the WinRT engine across calls and stitching column-fragmented monospace/terminal lines
 /// back into clean left-to-right, top-to-bottom reading order.
@@ -954,7 +974,7 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
     let mut raw_lines = Vec::with_capacity(line_count as usize);
     for li in 0..line_count {
         let wl = win_lines.GetAt(li)?;
-        let line_text = wl.Text()?.to_string();
+        let line_text = sanitize_ocr_text(&wl.Text()?.to_string());
         let win_words = wl.Words()?;
         let word_count = win_words.Size()?;
         let mut words = Vec::with_capacity(word_count as usize);
@@ -962,7 +982,7 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
 
         for wi in 0..word_count {
             let ww = win_words.GetAt(wi)?;
-            let word_text = ww.Text()?.to_string();
+            let word_text = sanitize_ocr_text(&ww.Text()?.to_string());
             let br = ww.BoundingRect()?;
             let rect = Rect::new(
                 frame.rect.x + br.X.round() as i32,
@@ -1588,5 +1608,11 @@ mod tests {
             fresh_ns,
             vec!["Error: connection timeout", "Target leaves south."]
         );
+    }
+
+    #[test]
+    fn sanitizes_control_and_bidi_spoofing_chars_from_ocr_text() {
+        let raw = "Hello\u{202E}dlroW\x07\x1B[31m\u{200B}\u{FEFF}\tOK\nLine2";
+        assert_eq!(sanitize_ocr_text(raw), "HellodlroW[31m\tOK\nLine2");
     }
 }

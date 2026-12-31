@@ -370,3 +370,46 @@ fn live_windows_end_to_end_introspection_and_uia_step() {
 
     win.close();
 }
+
+#[test]
+fn locked_guardrails_block_rpc_mutation_desktop_observe_and_window_leakage() {
+    let engine = CubitEngine::new();
+    let cfg = GuardrailsConfig {
+        require_authorization: true,
+        authorized_pids: vec![u32::MAX - 1],
+        block_os_shortcuts: true,
+        restrict_observe_to_authorized: true,
+        locked: true,
+        ..Default::default()
+    };
+    let applied = engine.try_set_guardrails(cfg).expect("initial lock succeeds");
+    assert!(applied.locked);
+    assert!(engine.is_guardrails_locked());
+
+    // RPC mutation to clear or widen guardrails must be rejected.
+    let rpc_clear = cubit::ipc::dispatch_rpc(
+        &engine,
+        "set_guardrails",
+        serde_json::to_value(GuardrailsConfig::default()).unwrap(),
+    );
+    assert!(rpc_clear.is_err(), "set_guardrails RPC must fail while locked");
+
+    // Spawning mystery workers must be rejected while locked.
+    let rpc_mystery = cubit::ipc::dispatch_rpc(&engine, "launch_mystery", serde_json::json!({ "level": 1 }));
+    assert!(rpc_mystery.is_err(), "launch_mystery RPC must fail while locked");
+
+    // Desktop-wide observation must be blocked under restrict_observe_to_authorized.
+    let desk_obs = engine.observe(&ObserveOptions {
+        target: ObserveTarget::Desktop,
+        include_image: false,
+        include_uia: false,
+        ..Default::default()
+    });
+    assert!(desk_obs.is_err(), "desktop observe must fail under strict_observe");
+
+    // Window listing must hide all unauthorized desktop windows.
+    assert!(
+        engine.list_windows().is_empty(),
+        "list_windows must not leak unauthorized desktop windows"
+    );
+}

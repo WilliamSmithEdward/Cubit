@@ -54,9 +54,58 @@ enum Command {
         /// Also expose the warm Named Pipe daemon on a background thread
         #[arg(long)]
         also_serve_pipe: bool,
+        /// Optional startup authorized process IDs (comma-separated)
+        #[arg(long)]
+        pids: Option<String>,
+        /// Optional startup authorized window title patterns (comma-separated)
+        #[arg(long)]
+        titles: Option<String>,
+        /// Optional startup authorized window HWNDs (comma-separated)
+        #[arg(long)]
+        hwnds: Option<String>,
+        /// Require explicit window authorization on startup
+        #[arg(long)]
+        require_auth: bool,
+        /// Auto-unocclude authorized target windows
+        #[arg(long)]
+        auto_unocclude: bool,
+        /// Block OS shell-escape shortcuts (Win+*, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab/Esc/F4/Space)
+        #[arg(long)]
+        block_os_shortcuts: bool,
+        /// Restrict read-only observation, OCR, window lists, and WinEvents strictly to authorized targets
+        #[arg(long)]
+        strict_observe: bool,
+        /// Permanently lock guardrails for the lifetime of this server (rejects all set_guardrails RPCs; implies --require-auth --block-os-shortcuts --strict-observe)
+        #[arg(long)]
+        lock_guardrails: bool,
     },
     /// Run persistent warm Named Pipe daemon (keeps DXGI + UIA + WinEvent hot)
-    Daemon,
+    Daemon {
+        /// Optional startup authorized process IDs (comma-separated)
+        #[arg(long)]
+        pids: Option<String>,
+        /// Optional startup authorized window title patterns (comma-separated)
+        #[arg(long)]
+        titles: Option<String>,
+        /// Optional startup authorized window HWNDs (comma-separated)
+        #[arg(long)]
+        hwnds: Option<String>,
+        /// Require explicit window authorization on startup
+        #[arg(long)]
+        require_auth: bool,
+        /// Auto-unocclude authorized target windows
+        #[arg(long)]
+        auto_unocclude: bool,
+        /// Block OS shell-escape shortcuts (Win+*, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab/Esc/F4/Space)
+        #[arg(long)]
+        block_os_shortcuts: bool,
+        /// Restrict read-only observation, OCR, window lists, and WinEvents strictly to authorized targets
+        #[arg(long)]
+        strict_observe: bool,
+        /// Permanently lock guardrails for the lifetime of this daemon (rejects all set_guardrails RPCs; implies --require-auth --block-os-shortcuts --strict-observe)
+        #[arg(long)]
+        lock_guardrails: bool,
+    },
     /// Observe screen + UIA accessibility tree (+ optional OCR and image output)
     Observe {
         /// Target: foreground | desktop | monitor:0 | title:<substr> | proc:<name> | hwnd:<hex/dec> | ref:@e1 | rect:x,y,w,h
@@ -298,6 +347,15 @@ enum Command {
         require_auth: bool,
         #[arg(long)]
         auto_unocclude: bool,
+        /// Block OS shell-escape shortcuts (Win+*, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab/Esc/F4/Space)
+        #[arg(long)]
+        block_os_shortcuts: bool,
+        /// Restrict read-only observation, OCR, window lists, and WinEvents strictly to authorized targets
+        #[arg(long)]
+        strict_observe: bool,
+        /// Permanently lock guardrails for the daemon's lifetime (one-way latch; implies --require-auth --block-os-shortcuts --strict-observe)
+        #[arg(long)]
+        lock: bool,
         /// Clear all guardrails back to default
         #[arg(long)]
         clear: bool,
@@ -530,6 +588,69 @@ fn call_daemon_or_local(cli: &Cli, method: &str, params: Value) -> Result<Value>
     cubit::ipc::dispatch_rpc(&engine, method, params)
 }
 
+fn build_guardrails_from_cli(
+    pids: &Option<String>,
+    titles: &Option<String>,
+    hwnds: &Option<String>,
+    require_auth: bool,
+    auto_unocclude: bool,
+    block_os_shortcuts: bool,
+    strict_observe: bool,
+    lock: bool,
+) -> Option<GuardrailsConfig> {
+    if pids.is_none()
+        && titles.is_none()
+        && hwnds.is_none()
+        && !require_auth
+        && !auto_unocclude
+        && !block_os_shortcuts
+        && !strict_observe
+        && !lock
+    {
+        return None;
+    }
+    let split_csv = |opt: &Option<String>| -> Vec<String> {
+        opt.as_ref()
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let authorized_pids: Vec<u32> = split_csv(pids)
+        .into_iter()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    let authorized_hwnds: Vec<u64> = split_csv(hwnds)
+        .into_iter()
+        .filter_map(|h| {
+            if let Some(hex) = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                h.parse::<u64>().ok()
+            }
+        })
+        .collect();
+    let authorized_title_patterns = split_csv(titles);
+    Some(GuardrailsConfig {
+        require_authorization: lock
+            || require_auth
+            || !authorized_pids.is_empty()
+            || !authorized_hwnds.is_empty()
+            || !authorized_title_patterns.is_empty(),
+        authorized_pids,
+        authorized_hwnds,
+        authorized_title_patterns,
+        auto_unocclude,
+        block_os_shortcuts: block_os_shortcuts || lock,
+        restrict_observe_to_authorized: strict_observe || lock,
+        locked: lock,
+        ..Default::default()
+    })
+}
+
 fn main() -> Result<()> {
     init_dpi_awareness();
 
@@ -544,8 +665,30 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match &cli.cmd {
-        Command::Mcp { also_serve_pipe } => {
+        Command::Mcp {
+            also_serve_pipe,
+            pids,
+            titles,
+            hwnds,
+            require_auth,
+            auto_unocclude,
+            block_os_shortcuts,
+            strict_observe,
+            lock_guardrails,
+        } => {
             let engine = Arc::new(CubitEngine::new());
+            if let Some(cfg) = build_guardrails_from_cli(
+                pids,
+                titles,
+                hwnds,
+                *require_auth,
+                *auto_unocclude,
+                *block_os_shortcuts,
+                *strict_observe,
+                *lock_guardrails,
+            ) {
+                let _ = engine.try_set_guardrails(cfg)?;
+            }
             if *also_serve_pipe {
                 let eng = Arc::clone(&engine);
                 let pipe = resolve_pipe_name(&cli);
@@ -557,8 +700,29 @@ fn main() -> Result<()> {
             }
             run_mcp_stdio(engine)?;
         }
-        Command::Daemon => {
+        Command::Daemon {
+            pids,
+            titles,
+            hwnds,
+            require_auth,
+            auto_unocclude,
+            block_os_shortcuts,
+            strict_observe,
+            lock_guardrails,
+        } => {
             let engine = Arc::new(CubitEngine::new());
+            if let Some(cfg) = build_guardrails_from_cli(
+                pids,
+                titles,
+                hwnds,
+                *require_auth,
+                *auto_unocclude,
+                *block_os_shortcuts,
+                *strict_observe,
+                *lock_guardrails,
+            ) {
+                let _ = engine.try_set_guardrails(cfg)?;
+            }
             let pipe = resolve_pipe_name(&cli);
             run_pipe_server(engine, &pipe)?;
         }
@@ -1204,6 +1368,9 @@ fn main() -> Result<()> {
             hwnds,
             require_auth,
             auto_unocclude,
+            block_os_shortcuts,
+            strict_observe,
+            lock,
             clear,
         } => {
             if *clear {
@@ -1213,51 +1380,20 @@ fn main() -> Result<()> {
                     serde_json::to_value(GuardrailsConfig::default())?,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&val)?);
-            } else if pids.is_none()
-                && titles.is_none()
-                && hwnds.is_none()
-                && !*require_auth
-                && !*auto_unocclude
-            {
-                let val = call_daemon_or_local(&cli, "get_guardrails", Value::Null)?;
+            } else if let Some(cfg) = build_guardrails_from_cli(
+                pids,
+                titles,
+                hwnds,
+                *require_auth,
+                *auto_unocclude,
+                *block_os_shortcuts,
+                *strict_observe,
+                *lock,
+            ) {
+                let val = call_daemon_or_local(&cli, "set_guardrails", serde_json::to_value(&cfg)?)?;
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
-                let split_csv = |opt: &Option<String>| -> Vec<String> {
-                    opt.as_ref()
-                        .map(|s| {
-                            s.split(',')
-                                .map(|p| p.trim().to_string())
-                                .filter(|p| !p.is_empty())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let authorized_pids: Vec<u32> = split_csv(pids)
-                    .into_iter()
-                    .filter_map(|p| p.parse::<u32>().ok())
-                    .collect();
-                let authorized_hwnds: Vec<u64> = split_csv(hwnds)
-                    .into_iter()
-                    .filter_map(|h| {
-                        if let Some(hex) = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")) {
-                            u64::from_str_radix(hex, 16).ok()
-                        } else {
-                            h.parse::<u64>().ok()
-                        }
-                    })
-                    .collect();
-                let cfg = GuardrailsConfig {
-                    require_authorization: *require_auth
-                        || !authorized_pids.is_empty()
-                        || !authorized_hwnds.is_empty()
-                        || titles.is_some(),
-                    authorized_pids,
-                    authorized_hwnds,
-                    authorized_title_patterns: split_csv(titles),
-                    auto_unocclude: *auto_unocclude,
-                    ..Default::default()
-                };
-                let val = call_daemon_or_local(&cli, "set_guardrails", serde_json::to_value(&cfg)?)?;
+                let val = call_daemon_or_local(&cli, "get_guardrails", Value::Null)?;
                 println!("{}", serde_json::to_string_pretty(&val)?);
             }
         }
