@@ -373,6 +373,10 @@ pub struct ObserveOptions {
     /// Automatically fall back to Windows OCR if UIA returns sparse/empty nodes or times out.
     #[serde(default = "default_true")]
     pub auto_ocr_fallback: bool,
+    /// Optional UIA `@eN` refs or case-insensitive node name substrings whose full, untruncated
+    /// `ValuePattern` text (preserving newlines) should be read and returned in `uia_values`.
+    #[serde(default)]
+    pub uia_read_values: Vec<String>,
     /// When targeting a specific window, use PrintWindow(PW_RENDERFULLCONTENT) to capture it even if occluded.
     #[serde(default)]
     pub capture_occluded_window: bool,
@@ -425,6 +429,7 @@ impl Default for ObserveOptions {
             ocr_crop_norm: None,
             ocr_diff: false,
             auto_ocr_fallback: true,
+            uia_read_values: Vec::new(),
             capture_occluded_window: false,
             include_events: true,
             include_windows: false,
@@ -591,6 +596,16 @@ pub struct TimingBreakdown {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiaNodeValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    pub name: String,
+    pub control_type: String,
+    pub value: String,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveResult {
     pub timestamp_ms: u64,
     pub frame_seq: u64,
@@ -617,6 +632,8 @@ pub struct ObserveResult {
     pub ocr: Option<OcrResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_diff_text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub uia_values: Vec<UiaNodeValue>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub events: Vec<DesktopEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1016,6 +1033,10 @@ pub struct WatchRequest {
     pub ocr_crop: Option<Rect>,
     #[serde(default)]
     pub ocr_crop_norm: Option<[f32; 4]>,
+    /// Optional UIA `@eN` ref or case-insensitive node name substring to poll as the line stream
+    /// via `ValuePattern` instead of pixel capture + OCR (zero-OCR, background-safe, sub-2ms).
+    #[serde(default)]
+    pub uia_value_source: Option<String>,
     #[serde(default)]
     pub initial_actions: Vec<Action>,
     /// Case-insensitive substrings against newly appeared OCR lines that wake the caller.
@@ -1065,6 +1086,7 @@ impl Default for WatchRequest {
             capture_occluded_window: false,
             ocr_crop: None,
             ocr_crop_norm: None,
+            uia_value_source: None,
             initial_actions: Vec::new(),
             wake_on_contains: Vec::new(),
             reflex_rules: Vec::new(),

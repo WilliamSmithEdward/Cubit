@@ -1,4 +1,4 @@
-use crate::types::{AxNode, AxTreeSnapshot, Point, Rect, elapsed_us};
+use crate::types::{AxNode, AxTreeSnapshot, Point, Rect, UiaNodeValue, elapsed_us};
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::RwLock;
@@ -118,6 +118,12 @@ enum UiaCommand {
         control_type: Option<String>,
         reply: Sender<Result<Option<AxNode>>>,
     },
+    ReadValue {
+        ref_id: Option<String>,
+        root_hwnd: u64,
+        name_contains: Option<String>,
+        reply: Sender<Result<UiaNodeValue>>,
+    },
 }
 
 struct CachedRef {
@@ -231,6 +237,28 @@ impl UiaClient {
         rrx.recv_timeout(Duration::from_millis(timeout_ms.max(150)))
             .map_err(|_| anyhow!("UIA find_element timed out"))?
     }
+
+    /// Reads the full, untruncated `ValuePattern` string (preserving newlines) from either a
+    /// cached `@eN` ref or a node matching `name_contains` under `root_hwnd`.
+    pub fn read_value(
+        &self,
+        ref_id: Option<String>,
+        root_hwnd: u64,
+        name_contains: Option<String>,
+        timeout_ms: u64,
+    ) -> Result<UiaNodeValue> {
+        let (rtx, rrx) = bounded(1);
+        self.tx
+            .send(UiaCommand::ReadValue {
+                ref_id,
+                root_hwnd,
+                name_contains,
+                reply: rtx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rrx.recv_timeout(Duration::from_millis(timeout_ms.max(150)))
+            .map_err(|_| anyhow!("UIA read_value timed out"))?
+    }
 }
 
 fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>) {
@@ -268,6 +296,9 @@ fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<
                 UiaCommand::FindElement { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
                 }
+                UiaCommand::ReadValue { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
+                }
             },
             Some(st) => match cmd {
                 UiaCommand::Snapshot { opts, reply } => {
@@ -297,6 +328,18 @@ fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<
                         name_contains.as_deref(),
                         automation_id.as_deref(),
                         control_type.as_deref(),
+                    ));
+                }
+                UiaCommand::ReadValue {
+                    ref_id,
+                    root_hwnd,
+                    name_contains,
+                    reply,
+                } => {
+                    let _ = reply.send(st.read_value(
+                        ref_id.as_deref(),
+                        root_hwnd,
+                        name_contains.as_deref(),
                     ));
                 }
             },
@@ -469,7 +512,14 @@ impl UiaWorkerState {
 
             let meaningful = is_meaningful_node(&node) || depth == 0;
             if meaningful {
-                if is_actionable_or_referenceable(&node) && !node.rect.is_empty() && !node.is_offscreen {
+                let has_geometry = !node.rect.is_empty();
+                let is_headless_uia_target = !has_geometry
+                    && !node.patterns.is_empty()
+                    && (!node.name.is_empty() || node.value.is_some());
+                if is_actionable_or_referenceable(&node)
+                    && !node.is_offscreen
+                    && (has_geometry || is_headless_uia_target)
+                {
                     let ref_id = format!("@e{next_ref_idx}");
                     next_ref_idx += 1;
                     node.ref_id = Some(ref_id.clone());
@@ -834,6 +884,119 @@ impl UiaWorkerState {
             name_ok && id_ok && ct_ok
         }))
     }
+
+    fn read_raw_value_from_cached(c: &mut CachedRef) -> Result<String> {
+        unsafe {
+            if let Some(ref pat) = c.value_pattern {
+                if let Ok(bstr) = pat.CurrentValue() {
+                    return Ok(normalize_raw_uia_value(&bstr.to_string()));
+                }
+                c.value_pattern = None;
+            }
+            if let Ok(pat) = c
+                .element
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            {
+                let bstr = pat.CurrentValue()?;
+                c.value_pattern = Some(pat);
+                return Ok(normalize_raw_uia_value(&bstr.to_string()));
+            }
+            let var = c.element.GetCurrentPropertyValue(UIA_ValueValuePropertyId)?;
+            Ok(normalize_raw_uia_value(&var.to_string()))
+        }
+    }
+
+    fn read_value(
+        &mut self,
+        ref_id: Option<&str>,
+        root_hwnd: u64,
+        name_contains: Option<&str>,
+    ) -> Result<UiaNodeValue> {
+        let start = Instant::now();
+        if let Some(rid) = ref_id {
+            let c = self
+                .lookup_cached_ref_mut(rid)
+                .ok_or_else(|| anyhow!("Ref '{rid}' not found (run observe first)"))?;
+            let value = Self::read_raw_value_from_cached(c)?;
+            return Ok(UiaNodeValue {
+                ref_id: c.node.ref_id.clone().or_else(|| Some(rid.to_string())),
+                name: c.node.name.clone(),
+                control_type: c.node.control_type.clone(),
+                value,
+                elapsed_us: elapsed_us(start),
+            });
+        }
+
+        let needle = name_contains
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("read_value requires either ref_id or name_contains"))?;
+
+        // Fast path: match against the latest cached generation (~0.3ms, zero tree walk!).
+        let find_matching_key = |gens: &VecDeque<(u64, HashMap<String, CachedRef>)>| -> Option<String> {
+            let (_, map) = gens.back()?;
+            let mut best: Option<(&String, bool)> = None;
+            for (k, v) in map {
+                if root_hwnd != 0 && v.node.hwnd != root_hwnd {
+                    continue;
+                }
+                if !v.node.patterns.iter().any(|p| p == "value") {
+                    continue;
+                }
+                let name_low = v.node.name.to_ascii_lowercase();
+                if name_low.contains(&needle) {
+                    let exact = name_low == needle;
+                    if exact {
+                        return Some(k.clone());
+                    }
+                    if best.is_none() {
+                        best = Some((k, false));
+                    }
+                }
+            }
+            best.map(|(k, _)| k.clone())
+        };
+
+        let matched_key = match find_matching_key(&self.generations) {
+            Some(k) => Some(k),
+            None => {
+                // Populate cache for `root_hwnd` once, then re-match.
+                let _ = self.snapshot(&UiaQueryOptions {
+                    root_hwnd,
+                    max_depth: 10,
+                    max_nodes: 350,
+                    budget_ms: 80,
+                    include_offscreen: false,
+                    start_ref_index: 1,
+                    merge_generation: false,
+                })?;
+                find_matching_key(&self.generations)
+            }
+        };
+
+        let key = matched_key.ok_or_else(|| {
+            anyhow!(
+                "No UIA Value node matching '{}' found in HWND 0x{:X}",
+                name_contains.unwrap_or(""),
+                root_hwnd
+            )
+        })?;
+        let c = self
+            .lookup_cached_ref_mut(&key)
+            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?;
+        let value = Self::read_raw_value_from_cached(c)?;
+        Ok(UiaNodeValue {
+            ref_id: c.node.ref_id.clone(),
+            name: c.node.name.clone(),
+            control_type: c.node.control_type.clone(),
+            value,
+            elapsed_us: elapsed_us(start),
+        })
+    }
+}
+
+fn normalize_raw_uia_value(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn extract_cached_node(elem: &IUIAutomationElement, depth: u32) -> AxNode {

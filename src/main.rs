@@ -141,6 +141,9 @@ enum Command {
         /// DPI/resize-invariant normalized crop before OCR: x_frac,y_frac,w_frac,h_frac (0.0..1.0)
         #[arg(long)]
         ocr_crop_norm: Option<String>,
+        /// Read full untruncated UIA ValuePattern text for matching `@eN` ref or node name substring (repeatable)
+        #[arg(long = "read-value")]
+        read_values: Vec<String>,
         /// Skip UIA tree extraction
         #[arg(long)]
         no_uia: bool,
@@ -183,6 +186,9 @@ enum Command {
         /// Shorthand zero-quoting action: UiaSetValue on `<ref>=<text>` (repeatable)
         #[arg(long = "set")]
         set_values: Vec<String>,
+        /// Shorthand zero-quoting action: UiaSetValue on `<ref>=<text>` with a trailing newline `\n` for single-call submit (repeatable)
+        #[arg(long = "set-line")]
+        set_line_values: Vec<String>,
         /// Shorthand zero-quoting action: UiaToggle on `<ref>` (repeatable, runs before --invoke)
         #[arg(long = "toggle")]
         toggle_refs: Vec<String>,
@@ -240,6 +246,9 @@ enum Command {
         /// Minimum ms to wait before checking --stop-ocr sentinels (skips local terminal echo)
         #[arg(long)]
         min_settle_ms: Option<u64>,
+        /// Read full untruncated UIA ValuePattern text for matching `@eN` ref or node name substring (repeatable)
+        #[arg(long = "read-value")]
+        read_values: Vec<String>,
         /// Skip UIA tree extraction on observe
         #[arg(long)]
         no_uia: bool,
@@ -264,9 +273,15 @@ enum Command {
         /// DPI/resize-invariant normalized crop before OCR: x_frac,y_frac,w_frac,h_frac (0.0..1.0)
         #[arg(long)]
         ocr_crop_norm: Option<String>,
+        /// Poll a UIA ValuePattern node (`@eN` ref or node name substring) directly instead of pixel capture + OCR
+        #[arg(long = "uia-value")]
+        uia_value: Option<String>,
         /// Optional initial UiaSetValue action `<ref>=<text>` (repeatable)
         #[arg(long = "set")]
         set_values: Vec<String>,
+        /// Optional initial UiaSetValue action `<ref>=<text>` with trailing `\n` for single-call submit (repeatable)
+        #[arg(long = "set-line")]
+        set_line_values: Vec<String>,
         /// Optional initial UiaInvoke action `<ref>` (repeatable)
         #[arg(long = "invoke")]
         invoke_refs: Vec<String>,
@@ -797,6 +812,7 @@ fn main() -> Result<()> {
             ocr_diff,
             ocr_crop,
             ocr_crop_norm,
+            read_values,
             no_uia,
             no_image,
             json: as_json,
@@ -824,6 +840,7 @@ fn main() -> Result<()> {
                 ocr_crop: parsed_crop,
                 ocr_crop_norm: parsed_crop_norm,
                 ocr_diff: *ocr_diff,
+                uia_read_values: read_values.clone(),
                 capture_occluded_window: *occluded,
                 ..Default::default()
             };
@@ -876,6 +893,15 @@ fn main() -> Result<()> {
                 }
                 if let Some(ax) = &obs.ax_compact {
                     print!("{ax}");
+                }
+                for uv in &obs.uia_values {
+                    println!(
+                        "UIA_VALUE {} \"{}\" ({:.2}ms):\n{}",
+                        uv.ref_id.as_deref().unwrap_or("-"),
+                        uv.name,
+                        uv.elapsed_us as f64 / 1000.0,
+                        uv.value
+                    );
                 }
                 if let Some(diff_txt) = &obs.ocr_diff_text {
                     print!("{diff_txt}");
@@ -955,6 +981,7 @@ fn main() -> Result<()> {
             json_payload,
             file,
             set_values,
+            set_line_values,
             toggle_refs,
             invoke_refs,
             select_refs,
@@ -974,6 +1001,7 @@ fn main() -> Result<()> {
             ocr_crop_norm,
             stop_ocr,
             min_settle_ms,
+            read_values,
             no_uia,
             no_image,
             json: as_json,
@@ -986,6 +1014,15 @@ fn main() -> Result<()> {
                 shorthand_actions.push(Action::UiaSetValue {
                     ref_id: r.trim().to_string(),
                     value: val.to_string(),
+                });
+            }
+            for sv in set_line_values {
+                let (r, val) = sv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--set-line expects <ref>=<text>, got '{sv}'"))?;
+                shorthand_actions.push(Action::UiaSetValue {
+                    ref_id: r.trim().to_string(),
+                    value: format!("{val}\n"),
                 });
             }
             for tr in toggle_refs {
@@ -1163,6 +1200,9 @@ fn main() -> Result<()> {
                 if let Some(ms) = min_settle_ms {
                     req.settle.min_settle_ms = *ms;
                 }
+                if !read_values.is_empty() {
+                    req.observe.uia_read_values.extend(read_values.clone());
+                }
                 if *no_uia {
                     req.observe.include_uia = false;
                 }
@@ -1238,6 +1278,15 @@ fn main() -> Result<()> {
                     if let Some(ax) = &step.observation.ax_compact {
                         print!("{ax}");
                     }
+                    for uv in &step.observation.uia_values {
+                        println!(
+                            "UIA_VALUE {} \"{}\" ({:.2}ms):\n{}",
+                            uv.ref_id.as_deref().unwrap_or("-"),
+                            uv.name,
+                            uv.elapsed_us as f64 / 1000.0,
+                            uv.value
+                        );
+                    }
                     if let Some(diff_txt) = &step.observation.ocr_diff_text {
                         print!("{diff_txt}");
                     } else if let Some(o) = &step.observation.ocr {
@@ -1258,7 +1307,9 @@ fn main() -> Result<()> {
             occluded,
             ocr_crop,
             ocr_crop_norm,
+            uia_value,
             set_values,
+            set_line_values,
             invoke_refs,
             wake_patterns,
             reflex_matches,
@@ -1280,6 +1331,15 @@ fn main() -> Result<()> {
                 initial_actions.push(Action::UiaSetValue {
                     ref_id: r.trim().to_string(),
                     value: val.to_string(),
+                });
+            }
+            for sv in set_line_values {
+                let (r, val) = sv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--set-line expects <ref>=<text>, got '{sv}'"))?;
+                initial_actions.push(Action::UiaSetValue {
+                    ref_id: r.trim().to_string(),
+                    value: format!("{val}\n"),
                 });
             }
             for ir in invoke_refs {
@@ -1327,6 +1387,7 @@ fn main() -> Result<()> {
                     .as_deref()
                     .map(parse_norm_rect_csv)
                     .transpose()?,
+                uia_value_source: uia_value.clone(),
                 initial_actions,
                 wake_on_contains: wake_patterns.clone(),
                 reflex_rules,
@@ -1805,6 +1866,11 @@ fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
                 .parse()
                 .map_err(|_| anyhow!("Invalid sleep ms in --rule '{name}': '{act}'"))?;
             actions.push(Action::Sleep { ms });
+        } else if let Some((ref_id, val)) = act.split_once("+=") {
+            actions.push(Action::UiaSetValue {
+                ref_id: ref_id.trim().to_string(),
+                value: format!("{val}\n"),
+            });
         } else if let Some((ref_id, val)) = act.split_once('=') {
             actions.push(Action::UiaSetValue {
                 ref_id: ref_id.trim().to_string(),
@@ -1929,6 +1995,80 @@ mod tests {
                 assert!(no_image);
             }
             _ => panic!("expected Workspace command"),
+        }
+    }
+
+    #[test]
+    fn parses_read_value_set_line_uia_value_and_submit_rule_action() {
+        let obs_cli = Cli::try_parse_from([
+            "cubit",
+            "observe",
+            "--no-image",
+            "--read-value",
+            "Status",
+            "--read-value",
+            "@e55",
+        ])
+        .expect("parse observe --read-value");
+        match obs_cli.cmd {
+            Command::Observe { read_values, .. } => {
+                assert_eq!(read_values, vec!["Status", "@e55"]);
+            }
+            _ => panic!("expected Observe command"),
+        }
+
+        let step_cli = Cli::try_parse_from([
+            "cubit",
+            "step",
+            "--set-line",
+            "@e20=status",
+            "--read-value",
+            "Output",
+        ])
+        .expect("parse step --set-line --read-value");
+        match step_cli.cmd {
+            Command::Step {
+                set_line_values,
+                read_values,
+                ..
+            } => {
+                assert_eq!(set_line_values, vec!["@e20=status"]);
+                assert_eq!(read_values, vec!["Output"]);
+            }
+            _ => panic!("expected Step command"),
+        }
+
+        let watch_cli = Cli::try_parse_from([
+            "cubit",
+            "watch",
+            "--uia-value",
+            "Output",
+            "--set-line",
+            "@e20=ping",
+            "--rule",
+            "quick:Alert=>@e20+=ack",
+        ])
+        .expect("parse watch --uia-value --set-line --rule");
+        match watch_cli.cmd {
+            Command::Watch {
+                uia_value,
+                set_line_values,
+                rules,
+                ..
+            } => {
+                assert_eq!(uia_value.as_deref(), Some("Output"));
+                assert_eq!(set_line_values, vec!["@e20=ping"]);
+                let parsed = parse_watch_rule_spec(&rules[0]).expect("parse += rule");
+                assert_eq!(parsed.actions.len(), 1);
+                match &parsed.actions[0] {
+                    Action::UiaSetValue { ref_id, value } => {
+                        assert_eq!(ref_id, "@e20");
+                        assert_eq!(value, "ack\n");
+                    }
+                    other => panic!("expected UiaSetValue, got {other:?}"),
+                }
+            }
+            _ => panic!("expected Watch command"),
         }
     }
 }
