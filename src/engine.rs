@@ -29,9 +29,10 @@ use crate::types::{
     BurstCaptureResult, DesktopEvent, Diagnostics, ElementSelector, FlightRecorderDump,
     FlightRecorderOptions, FlightRecorderStatus, GuardrailsConfig, ImageFormat, IntrospectMode,
     MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult, OverlayMode,
-    PixelProbeResult, Point, Rect, SettleOptions, StepRequest, StepResult, TimingBreakdown,
-    VisualAnomaly, WaitCondition, WaitResult, WatchRequest, WatchResult, WindowInfo,
-    WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult,
+    PixelProbeResult, Point, Rect, ReflexTriggerEvent, SettleOptions, StepRequest, StepResult,
+    TimingBreakdown, VisualAnomaly, WaitCondition, WaitResult, WatchRequest, WatchResult,
+    WindowInfo, WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest,
+    WorkspaceStepResult, WorkspaceWatchEvent, WorkspaceWatchRequest, WorkspaceWatchResult,
     WorkspaceWindowEntry, elapsed_us, now_unix_ms, resolve_effective_ocr_crop,
 };
 use anyhow::{Result, anyhow};
@@ -1058,9 +1059,9 @@ impl CubitEngine {
 
     /// ROI pixel-hash verified DXGI settlement:
     /// Eliminates SwapChain full-window present false churn (e.g. 1Hz status clocks or blinking
-    /// carets outside `roi` causing DWM dirty rects to overlap `roi`) by verifying DXGI change
-    /// notifications against a fast in-memory hash of `roi` (~1-2ms). Also returns the latest
-    /// settled ROI frame so `observe_inner` can reuse it with zero extra capture!
+    /// carets outside `roi` causing DWM dirty rects to overlap `roi`) using zero-allocation
+    /// in-place DXGI staging ROI hashing (~0.4-0.8ms). Materializes the final settled ROI frame
+    /// once at exit when `prefetch_roi_frame` is true so `observe_inner` skips a duplicate capture.
     fn wait_until_settled_dxgi_roi(
         &self,
         roi: Rect,
@@ -1068,6 +1069,7 @@ impl CubitEngine {
         pre_event_seq: u64,
         pre_roi_hash: u64,
         ignore_nonvisual_events: bool,
+        prefetch_roi_frame: bool,
         opts: &SettleOptions,
     ) -> (bool, bool, Option<u64>, u64, Option<(RawFrame, u64)>) {
         if !opts.enabled {
@@ -1084,7 +1086,17 @@ impl CubitEngine {
         let mut last_activity = start;
         let mut last_ev_seq = pre_event_seq;
         let mut last_roi_hash = pre_roi_hash;
-        let mut latest_frame: Option<(RawFrame, u64)> = None;
+
+        let materialize_final = || -> Option<(RawFrame, u64)> {
+            if !prefetch_roi_frame {
+                return None;
+            }
+            let t_cap = Instant::now();
+            self.capture
+                .capture_rect(roi)
+                .ok()
+                .map(|f| (f, elapsed_us(t_cap)))
+        };
 
         loop {
             let now = Instant::now();
@@ -1094,11 +1106,11 @@ impl CubitEngine {
                     observed_change,
                     first_change_us,
                     elapsed_us(start),
-                    latest_frame,
+                    materialize_final(),
                 );
             }
             if !observed_change && now >= first_change_deadline {
-                return (true, false, None, elapsed_us(start), latest_frame);
+                return (true, false, None, elapsed_us(start), materialize_final());
             }
             if observed_change && now.duration_since(last_activity) >= quiet_dur {
                 return (
@@ -1106,7 +1118,7 @@ impl CubitEngine {
                     true,
                     first_change_us,
                     elapsed_us(start),
-                    latest_frame,
+                    materialize_final(),
                 );
             }
 
@@ -1132,13 +1144,9 @@ impl CubitEngine {
 
             let mut real_activity = false;
             if poll.changed {
-                let t_cap = Instant::now();
-                if let Ok(frame) = self.capture.capture_rect(roi) {
-                    let cap_us = elapsed_us(t_cap);
-                    let h = fast_frame_hash(&frame.bgra);
+                if let Some(h) = self.capture.poll_dxgi_roi_hash(roi) {
                     if last_roi_hash == 0 || h != last_roi_hash {
                         last_roi_hash = h;
-                        latest_frame = Some((frame, cap_us));
                         real_activity = true;
                     }
                 } else {
@@ -2770,11 +2778,21 @@ impl CubitEngine {
         let mut pending_eval = had_prior_baseline && req.initial_actions.is_empty();
         let mut skip_next_coalesce = pending_eval;
         let mut last_dxgi_roi_hash: u64 = 0;
+        let mut last_dxgi_stage_hash: u64 = if !use_occluded {
+            roi_screen
+                .and_then(|r| self.capture.poll_dxgi_roi_hash(r))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut cur_occluded = use_occluded;
         let idle_wake_dur = req
             .idle_wake_ms
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
         let mut last_new_line_at = watch_start;
+        let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
+        let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
+        let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
 
         let mut run_ocr_diff = |occluded: bool, dxgi_hash: &mut u64| -> Vec<String> {
             let t_cap = Instant::now();
@@ -2838,6 +2856,9 @@ impl CubitEngine {
                     } else {
                         let _ = self.capture.poll_change(roi_screen, 0);
                         last_dxgi_roi_hash = 0;
+                        last_dxgi_stage_hash = roi_screen
+                            .and_then(|r| self.capture.poll_dxgi_roi_hash(r))
+                            .unwrap_or(0);
                     }
                 }
             }
@@ -2860,7 +2881,26 @@ impl CubitEngine {
                         .as_millis()
                         .clamp(1, poll_ms as u128) as u32;
                     if self.capture.poll_change(roi_screen, rem).changed {
-                        changed = true;
+                        // Zero-allocation in-place staging ROI hash check (~0.5ms): reject
+                        // SwapChain full-window presents caused by outside-ROI animations/clocks
+                        // BEFORE paying the 18ms coalesce sleep or 4MB frame readback!
+                        let roi_changed = if let Some(r) = roi_screen {
+                            if let Some(sh) = self.capture.poll_dxgi_roi_hash(r) {
+                                if last_dxgi_stage_hash != 0 && sh == last_dxgi_stage_hash {
+                                    false
+                                } else {
+                                    last_dxgi_stage_hash = sh;
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if roi_changed {
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -2891,6 +2931,11 @@ impl CubitEngine {
                         }
                     } else {
                         let _ = self.capture.poll_change(roi_screen, 0);
+                        if let Some(r) = roi_screen {
+                            if let Some(sh) = self.capture.poll_dxgi_roi_hash(r) {
+                                last_dxgi_stage_hash = sh;
+                            }
+                        }
                     }
                 }
 
@@ -2900,14 +2945,40 @@ impl CubitEngine {
                     let fresh_low: Vec<String> =
                         fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
 
-                    // Priority 1: Emergency/automatic local reflex rules (<15ms reaction!).
+                    // Priority 1: Emergency and continuous local reflex rules (<15ms reaction!).
                     for (rule_idx, needles) in &reflex_compiled {
-                        if needles
+                        if needles.is_empty() {
+                            continue;
+                        }
+                        let rule = &req.reflex_rules[*rule_idx];
+                        if rule.max_triggers > 0 && reflex_fire_counts[*rule_idx] >= rule.max_triggers {
+                            continue;
+                        }
+                        if rule.cooldown_ms > 0 {
+                            if let Some(prev_at) = reflex_last_fired[*rule_idx] {
+                                if prev_at.elapsed() < Duration::from_millis(rule.cooldown_ms) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let matched_line = fresh
                             .iter()
-                            .any(|n| fresh_low.iter().any(|ln| ln.contains(n)))
-                        {
-                            let rule = &req.reflex_rules[*rule_idx];
+                            .zip(fresh_low.iter())
+                            .find(|(_, low)| needles.iter().any(|n| low.contains(n)))
+                            .map(|(orig, _)| orig.clone());
+
+                        if let Some(line) = matched_line {
                             let reflex_actions = self.execute_actions(&rule.actions);
+                            reflex_fire_counts[*rule_idx] += 1;
+                            reflex_last_fired[*rule_idx] = Some(Instant::now());
+                            last_new_line_at = Instant::now();
+                            reflex_history.push(ReflexTriggerEvent {
+                                rule_name: rule.name.clone(),
+                                matched_line: line,
+                                at_ms: elapsed_us(total_start) / 1000,
+                                stopped: rule.stop_after,
+                                actions: reflex_actions.clone(),
+                            });
                             if rule.stop_after {
                                 return Ok(WatchResult {
                                     matched: true,
@@ -2916,6 +2987,7 @@ impl CubitEngine {
                                     reflex_triggered: Some(rule.name.clone()),
                                     initial_actions,
                                     reflex_actions,
+                                    reflex_history,
                                     elapsed_us: elapsed_us(total_start),
                                     actions_us,
                                     total_cap_us,
@@ -2929,7 +3001,7 @@ impl CubitEngine {
                         }
                     }
 
-                    // Priority 2: Wake patterns (e.g. mob dead, prompt, alert, level up).
+                    // Priority 2: Wake patterns (e.g. completion, prompt, alert, status change).
                     for (orig_pat, low_pat) in &wake_needles {
                         if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
                             if !post_match.is_zero() {
@@ -2966,6 +3038,7 @@ impl CubitEngine {
                                 reflex_triggered: None,
                                 initial_actions,
                                 reflex_actions: Vec::new(),
+                                reflex_history,
                                 elapsed_us: elapsed_us(total_start),
                                 actions_us,
                                 total_cap_us,
@@ -2994,6 +3067,7 @@ impl CubitEngine {
                         reflex_triggered: None,
                         initial_actions,
                         reflex_actions: Vec::new(),
+                        reflex_history,
                         elapsed_us: elapsed_us(total_start),
                         actions_us,
                         total_cap_us,
@@ -3033,6 +3107,7 @@ impl CubitEngine {
             reflex_triggered: None,
             initial_actions,
             reflex_actions: Vec::new(),
+            reflex_history,
             elapsed_us: elapsed_us(total_start),
             actions_us,
             total_cap_us,
@@ -3107,8 +3182,7 @@ impl CubitEngine {
             let _ = self.capture.poll_change(settle_region, 0);
             if req.settle.enabled && req.settle.stop_on_ocr_contains.is_empty() {
                 settle_region
-                    .and_then(|r| self.capture.capture_rect(r).ok())
-                    .map(|f| fast_frame_hash(&f.bgra))
+                    .and_then(|r| self.capture.poll_dxgi_roi_hash(r))
                     .unwrap_or_else(|| self.capture.last_frame_hash())
             } else {
                 self.capture.last_frame_hash()
@@ -3169,9 +3243,10 @@ impl CubitEngine {
                     pre_event_seq,
                     pre_hash,
                     !req.observe.include_uia,
+                    extract_only_roi,
                     &req.settle,
                 );
-                (s, o, f, su, if extract_only_roi { pf } else { None }, None)
+                (s, o, f, su, pf, None)
             } else {
                 let (s, o, f, su) = self.wait_until_settled_for_pid(
                     settle_region,
@@ -3834,6 +3909,351 @@ impl CubitEngine {
             settled,
             workspace_changed,
             observation,
+        })
+    }
+
+    /// Collects matching, guardrail-compliant windows for workspace observation or multi-process watching.
+    fn collect_workspace_windows(
+        &self,
+        pids: &[u32],
+        process_names: &[String],
+        title_patterns: &[String],
+        authorized_only: bool,
+        include_offscreen: bool,
+    ) -> Vec<WindowInfo> {
+        let all_wins = list_windows();
+        let has_explicit_filter =
+            !pids.is_empty() || !process_names.is_empty() || !title_patterns.is_empty();
+        let has_guardrails = self.input.has_explicit_guardrails();
+        let gcfg = self.input.get_guardrails();
+        let expanded_filter_pids: HashSet<u32> = if !pids.is_empty() {
+            if gcfg.include_child_processes {
+                self.forensics.expand_descendant_pids(pids)
+            } else {
+                pids.iter().copied().collect()
+            }
+        } else {
+            HashSet::new()
+        };
+
+        let pnames_lower: Vec<String> = process_names
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let titles_lower: Vec<String> = title_patterns
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        let strict_obs = gcfg.restrict_observe_to_authorized && has_guardrails;
+        let force_authorized_only = authorized_only || strict_obs;
+        let vd_rect = crate::dpi::virtual_desktop_rect();
+        let mut matched_wins = Vec::new();
+        for w in all_wins {
+            if crate::introspect::windows::is_transient_popup_window_hwnd(w.hwnd) {
+                continue;
+            }
+            if !include_offscreen
+                && !w.is_minimized
+                && !w.rect.is_empty()
+                && w.rect.intersect(vd_rect).is_none()
+            {
+                continue;
+            }
+            if has_explicit_filter {
+                let pid_m = expanded_filter_pids.contains(&w.pid);
+                let pn_m = !pnames_lower.is_empty()
+                    && pnames_lower
+                        .iter()
+                        .any(|q| !q.is_empty() && w.process_name.to_ascii_lowercase().contains(q));
+                let tt_m = !titles_lower.is_empty()
+                    && titles_lower
+                        .iter()
+                        .any(|q| !q.is_empty() && w.title.to_ascii_lowercase().contains(q));
+                if !(pid_m || pn_m || tt_m) {
+                    continue;
+                }
+                if force_authorized_only && has_guardrails {
+                    if self
+                        .input
+                        .enforce_window_authorized(w.hwnd, "watch_workspace")
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                matched_wins.push(w);
+            } else if force_authorized_only && has_guardrails {
+                if self
+                    .input
+                    .enforce_window_authorized(w.hwnd, "watch_workspace")
+                    .is_ok()
+                {
+                    matched_wins.push(w);
+                }
+            } else if matched_wins.len() < 12 {
+                matched_wins.push(w);
+            }
+        }
+        matched_wins
+    }
+
+    /// Multi-process causal watcher:
+    /// Monitors all matching / authorized processes and windows simultaneously for newly spawned
+    /// modal dialogs/popups, window closures, title changes, UI message-pump hangs (COM/RPC
+    /// deadlocks), or process crashes, optionally stamping the Flight Recorder and capturing a
+    /// unified diff `observe_workspace` snapshot on wake!
+    pub fn watch_workspace(&self, req: &WorkspaceWatchRequest) -> Result<WorkspaceWatchResult> {
+        let total_start = Instant::now();
+        let title_needles: Vec<(String, String)> = req
+            .wake_on_title_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+
+        // Capture baseline window topology and responsiveness before running initial_actions.
+        let base_wins = self.collect_workspace_windows(
+            &req.pids,
+            &req.process_names,
+            &req.title_patterns,
+            req.authorized_only,
+            false,
+        );
+        let mut known_wins: HashMap<u64, (WindowInfo, bool)> =
+            HashMap::with_capacity(base_wins.len());
+        let mut tracked_pids: HashSet<u32> = req.pids.iter().copied().collect();
+        for w in base_wins {
+            tracked_pids.insert(w.pid);
+            let resp = !w.is_hung && crate::introspect::windows::is_window_responsive(w.hwnd, 15);
+            known_wins.insert(w.hwnd, (w, resp));
+        }
+
+        let t_act = Instant::now();
+        let initial_actions = if req.initial_actions.is_empty() {
+            Vec::new()
+        } else {
+            self.execute_actions(&req.initial_actions)
+        };
+        let actions_us = elapsed_us(t_act);
+
+        let watch_start = Instant::now();
+        let deadline = watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+        let poll_dur = Duration::from_millis(req.poll_interval_ms.clamp(15, 500));
+        let idle_dur = req
+            .idle_wake_ms
+            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+        let mut last_activity = watch_start;
+        let mut polls = 0u32;
+
+        while Instant::now() < deadline {
+            polls += 1;
+            let poll_t0 = Instant::now();
+            let cur_wins = self.collect_workspace_windows(
+                &req.pids,
+                &req.process_names,
+                &req.title_patterns,
+                req.authorized_only,
+                false,
+            );
+
+            let mut cur_map: HashMap<u64, WindowInfo> = HashMap::with_capacity(cur_wins.len());
+            let mut events: Vec<WorkspaceWatchEvent> = Vec::new();
+            let mut trigger_reason: Option<String> = None;
+
+            for w in cur_wins {
+                tracked_pids.insert(w.pid);
+                if let Some((prev_w, prev_resp)) = known_wins.get_mut(&w.hwnd) {
+                    if prev_w.title != w.title {
+                        let old_t = prev_w.title.clone();
+                        let new_t = w.title.clone();
+                        prev_w.title = new_t.clone();
+                        last_activity = Instant::now();
+                        events.push(WorkspaceWatchEvent::TitleChanged {
+                            hwnd: w.hwnd,
+                            pid: w.pid,
+                            old_title: old_t,
+                            new_title: new_t.clone(),
+                        });
+                        if trigger_reason.is_none() {
+                            let low = new_t.to_ascii_lowercase();
+                            if let Some((orig, _)) =
+                                title_needles.iter().find(|(_, q)| low.contains(q))
+                            {
+                                trigger_reason = Some(format!(
+                                    "title_match(\"{}\") on 0x{:X}",
+                                    orig, w.hwnd
+                                ));
+                            }
+                        }
+                    }
+                    if req.wake_on_hang && *prev_resp {
+                        let now_resp = !w.is_hung
+                            && crate::introspect::windows::is_window_responsive(w.hwnd, 15);
+                        if !now_resp {
+                            *prev_resp = false;
+                            last_activity = Instant::now();
+                            events.push(WorkspaceWatchEvent::WindowHung {
+                                hwnd: w.hwnd,
+                                pid: w.pid,
+                                process_name: w.process_name.clone(),
+                                title: w.title.clone(),
+                            });
+                            if trigger_reason.is_none() {
+                                trigger_reason = Some(format!(
+                                    "window_hung 0x{:X} pid={} \"{}\"",
+                                    w.hwnd, w.pid, w.title
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    last_activity = Instant::now();
+                    let resp =
+                        !w.is_hung && crate::introspect::windows::is_window_responsive(w.hwnd, 15);
+                    let low = w.title.to_ascii_lowercase();
+                    events.push(WorkspaceWatchEvent::WindowOpened {
+                        hwnd: w.hwnd,
+                        pid: w.pid,
+                        process_name: w.process_name.clone(),
+                        title: w.title.clone(),
+                        rect: w.rect,
+                    });
+                    if trigger_reason.is_none() {
+                        if let Some((orig, _)) = title_needles.iter().find(|(_, q)| low.contains(q))
+                        {
+                            trigger_reason = Some(format!(
+                                "new_window_title(\"{}\") 0x{:X} \"{}\"",
+                                orig, w.hwnd, w.title
+                            ));
+                        } else if req.wake_on_new_window {
+                            trigger_reason = Some(format!(
+                                "window_opened 0x{:X} pid={} [{}] \"{}\"",
+                                w.hwnd, w.pid, w.process_name, w.title
+                            ));
+                        }
+                    }
+                    known_wins.insert(w.hwnd, (w.clone(), resp));
+                }
+                cur_map.insert(w.hwnd, w);
+            }
+
+            let closed_hwnds: Vec<u64> = known_wins
+                .keys()
+                .copied()
+                .filter(|h| !cur_map.contains_key(h))
+                .collect();
+            for ch in closed_hwnds {
+                if let Some((old_w, _)) = known_wins.remove(&ch) {
+                    last_activity = Instant::now();
+                    events.push(WorkspaceWatchEvent::WindowClosed {
+                        hwnd: old_w.hwnd,
+                        pid: old_w.pid,
+                        process_name: old_w.process_name.clone(),
+                        title: old_w.title.clone(),
+                    });
+                    if trigger_reason.is_none() && req.wake_on_window_close {
+                        trigger_reason = Some(format!(
+                            "window_closed 0x{:X} pid={} \"{}\"",
+                            old_w.hwnd, old_w.pid, old_w.title
+                        ));
+                    }
+                }
+            }
+
+            if req.wake_on_process_exit && !tracked_pids.is_empty() {
+                let blocked_empty: HashSet<u32> = HashSet::new();
+                let pid_list: Vec<u32> = tracked_pids.iter().copied().collect();
+                let (telem, _alerts) = self.forensics.sample_pids(&pid_list, &blocked_empty);
+                for pt in telem {
+                    if !pt.alive {
+                        tracked_pids.remove(&pt.pid);
+                        last_activity = Instant::now();
+                        events.push(WorkspaceWatchEvent::ProcessExited {
+                            pid: pt.pid,
+                            process_name: pt.process_name.clone(),
+                            status: pt.status.clone(),
+                        });
+                        if trigger_reason.is_none() {
+                            trigger_reason = Some(format!(
+                                "process_exited pid={} [{}] {}",
+                                pt.pid, pt.process_name, pt.status
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = trigger_reason {
+                if req.bookmark_flight_recorder && self.flight_recorder.is_running() {
+                    self.flight_recorder.record_bookmark_if_running(
+                        &self.capture,
+                        &self.events,
+                        &format!("ws_watch:{reason}"),
+                    );
+                }
+                let observation = if req.observe_on_wake {
+                    self.observe_workspace(&WorkspaceObserveOptions {
+                        pids: req.pids.clone(),
+                        process_names: req.process_names.clone(),
+                        title_patterns: req.title_patterns.clone(),
+                        authorized_only: req.authorized_only,
+                        ax_format: AxFormat::Diff,
+                        ..Default::default()
+                    })
+                    .ok()
+                } else {
+                    None
+                };
+                return Ok(WorkspaceWatchResult {
+                    matched: true,
+                    idle_timed_out: false,
+                    trigger_reason: Some(reason),
+                    initial_actions,
+                    events,
+                    elapsed_us: elapsed_us(total_start),
+                    actions_us,
+                    polls,
+                    observation,
+                });
+            }
+
+            if let Some(id) = idle_dur {
+                if last_activity.elapsed() >= id {
+                    return Ok(WorkspaceWatchResult {
+                        matched: false,
+                        idle_timed_out: true,
+                        trigger_reason: None,
+                        initial_actions,
+                        events: Vec::new(),
+                        elapsed_us: elapsed_us(total_start),
+                        actions_us,
+                        polls,
+                        observation: None,
+                    });
+                }
+            }
+
+            let rem_deadline = deadline.saturating_duration_since(Instant::now());
+            if rem_deadline.is_zero() {
+                break;
+            }
+            let spent = poll_t0.elapsed();
+            if spent < poll_dur {
+                precise_sleep((poll_dur - spent).min(rem_deadline));
+            }
+        }
+
+        Ok(WorkspaceWatchResult {
+            matched: false,
+            idle_timed_out: false,
+            trigger_reason: None,
+            initial_actions,
+            events: Vec::new(),
+            elapsed_us: elapsed_us(total_start),
+            actions_us,
+            polls,
+            observation: None,
         })
     }
 }

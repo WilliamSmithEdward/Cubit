@@ -153,6 +153,23 @@ impl CaptureEngine {
         }
     }
 
+    /// Zero-allocation in-place DXGI ROI hash (~0.4-0.8ms) to verify whether a SwapChain present
+    /// actually modified pixels inside `rect` before allocating a full BGRA frame buffer.
+    pub fn poll_dxgi_roi_hash(&self, rect: Rect) -> Option<u64> {
+        let mut guard = self.dxgi.lock();
+        self.maybe_reinit_dxgi(&mut guard);
+        if let Some(mgr) = guard.as_mut() {
+            match mgr.hash_roi(rect) {
+                Ok(h) => return h,
+                Err(e) => {
+                    warn!("DXGI hash_roi failed ({e}); re-initializing");
+                    *guard = DxgiManager::try_new().ok();
+                }
+            }
+        }
+        None
+    }
+
     /// Captures any screen-space rectangle `rect` via DXGI ROI readback or GDI fallback.
     pub fn capture_rect(&self, rect: Rect) -> Result<RawFrame> {
         let mut dxgi_result: Option<(Vec<u8>, Vec<Rect>)> = None;

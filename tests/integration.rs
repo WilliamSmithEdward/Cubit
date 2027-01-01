@@ -160,8 +160,13 @@ fn ax_compact_and_diff_formatting() {
     assert!(diff.contains("*FOCUS*"));
 }
 
+use std::sync::Mutex;
+
+static LIVE_UI_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn live_windows_end_to_end_introspection_and_uia_step() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let engine = Arc::new(CubitEngine::new());
     let monitors = engine.list_monitors();
     assert!(!monitors.is_empty(), "Expected at least one monitor");
@@ -416,6 +421,7 @@ fn locked_guardrails_block_rpc_mutation_desktop_observe_and_window_leakage() {
 
 #[test]
 fn watch_idle_wake_exits_early_and_avoids_busy_spin() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let win = TestTargetWindow::spawn().expect("spawn test target window");
     let engine = CubitEngine::new();
     engine.set_guardrails(GuardrailsConfig {
@@ -453,4 +459,147 @@ fn watch_idle_wake_exits_early_and_avoids_busy_spin() {
     );
 
     win.close();
+}
+
+#[test]
+fn watch_multi_rule_continuous_and_stopping_reflexes() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let win = TestTargetWindow::spawn_topmost().expect("spawn topmost test target");
+    let engine = CubitEngine::new();
+    engine.set_guardrails(GuardrailsConfig {
+        require_authorization: true,
+        authorized_hwnds: vec![win.hwnd],
+        ..Default::default()
+    });
+
+    // Observe once to populate UIA refs and OCR baseline ("Count: 0").
+    let obs = engine
+        .observe(&ObserveOptions {
+            target: ObserveTarget::WindowHwnd { hwnd: win.hwnd },
+            include_image: false,
+            include_ocr: true,
+            include_uia: true,
+            ..Default::default()
+        })
+        .expect("initial observe");
+    let ax = obs.ax_compact.as_deref().unwrap_or("");
+    let inc_ref = ax
+        .lines()
+        .find(|l| l.contains("Increment"))
+        .and_then(|l| l.trim().split_whitespace().next())
+        .expect("find Increment button ref")
+        .to_string();
+
+    // Initial action increments 0 -> 1.
+    // Rule 1 (stop_after=false) sees "Count: 1" and increments 1 -> 2 while keeping watch alive.
+    // Rule 2 (stop_after=true) sees "Count: 2" and increments 2 -> 3, then stops and returns!
+    let res = engine
+        .watch(&cubit::types::WatchRequest {
+            target: ObserveTarget::WindowHwnd { hwnd: win.hwnd },
+            initial_actions: vec![Action::UiaInvoke {
+                ref_id: inc_ref.clone(),
+            }],
+            reflex_rules: vec![
+                cubit::types::WatchReflexRule {
+                    name: "step_at_1".into(),
+                    match_contains: vec!["Count: 1".into(), "Count:1".into()],
+                    actions: vec![Action::UiaInvoke {
+                        ref_id: inc_ref.clone(),
+                    }],
+                    stop_after: false,
+                    cooldown_ms: 50,
+                    max_triggers: 1,
+                },
+                cubit::types::WatchReflexRule {
+                    name: "finish_at_2".into(),
+                    match_contains: vec!["Count: 2".into(), "Count:2".into()],
+                    actions: vec![Action::UiaInvoke { ref_id: inc_ref }],
+                    stop_after: true,
+                    cooldown_ms: 0,
+                    max_triggers: 1,
+                },
+            ],
+            max_wait_ms: 5000,
+            poll_interval_ms: 25,
+            min_wait_ms: 40,
+            idle_wake_ms: Some(2500),
+            ..Default::default()
+        })
+        .expect("multi-rule watch");
+
+    assert!(res.matched, "expected stopping reflex to match (diff={:?})", res.accumulated_diff_lines);
+    assert_eq!(res.reflex_triggered.as_deref(), Some("finish_at_2"));
+    assert_eq!(
+        res.reflex_history.len(),
+        2,
+        "expected both continuous and stopping reflexes in history: {:?}",
+        res.reflex_history
+    );
+    assert_eq!(res.reflex_history[0].rule_name, "step_at_1");
+    assert!(!res.reflex_history[0].stopped);
+    assert_eq!(res.reflex_history[1].rule_name, "finish_at_2");
+    assert!(res.reflex_history[1].stopped);
+    assert_eq!(win.clicks(), 3, "expected 3 total clicks across init + 2 reflexes");
+
+    win.close();
+}
+
+#[test]
+fn watch_workspace_detects_spawned_window_and_returns_live_diff() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let my_pid = std::process::id();
+    let engine = CubitEngine::new();
+    engine.set_guardrails(GuardrailsConfig {
+        require_authorization: true,
+        authorized_pids: vec![my_pid],
+        restrict_observe_to_authorized: true,
+        ..Default::default()
+    });
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let win = TestTargetWindow::spawn().expect("spawn delayed window");
+        let _ = ready_tx.send(win.hwnd);
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        win.close();
+    });
+
+    let res = engine
+        .watch_workspace(&cubit::types::WorkspaceWatchRequest {
+            pids: vec![my_pid],
+            authorized_only: true,
+            wake_on_new_window: true,
+            observe_on_wake: true,
+            max_wait_ms: 4000,
+            poll_interval_ms: 30,
+            ..Default::default()
+        })
+        .expect("watch_workspace");
+
+    let spawned_hwnd = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("receive spawned hwnd");
+    let _ = done_tx.send(());
+    let _ = spawner.join();
+
+    assert!(res.matched, "watch_workspace should wake when new window spawns");
+    assert!(
+        res.events.iter().any(|e| matches!(
+            e,
+            cubit::types::WorkspaceWatchEvent::WindowOpened { hwnd, .. } if *hwnd == spawned_hwnd
+        )),
+        "expected WindowOpened event for 0x{:X}, got {:?}",
+        spawned_hwnd,
+        res.events
+    );
+    let obs = res
+        .observation
+        .expect("observe_on_wake should include unified workspace snapshot");
+    assert!(
+        obs.windows.iter().any(|w| w.window.hwnd == spawned_hwnd),
+        "workspace observation should include the newly opened window 0x{:X}",
+        spawned_hwnd
+    );
 }

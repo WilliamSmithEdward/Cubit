@@ -316,6 +316,99 @@ impl DxgiOutputDuplicator {
 
         Ok((clipped, out))
     }
+
+    /// Zero-allocation in-place GPU ROI pixel hash:
+    /// Copies `roi_screen` into the reusable staging texture, maps it, and computes a 64-bit
+    /// FNV-1a RGB hash directly over `mapped.pData` without allocating or copying a multi-MB buffer.
+    pub fn hash_roi(&mut self, roi_screen: Rect) -> Result<u64> {
+        let Some(clipped) = roi_screen.intersect(self.desktop_rect) else {
+            return Err(anyhow!("ROI does not intersect output"));
+        };
+        let w = clipped.width as u32;
+        let h = clipped.height as u32;
+
+        let need_new = match &self.staging {
+            Some((sw, sh, _)) => *sw < w || *sh < h,
+            None => true,
+        };
+        if need_new {
+            let alloc_w = w.max(self.staging.as_ref().map(|s| s.0).unwrap_or(0));
+            let alloc_h = h.max(self.staging.as_ref().map(|s| s.1).unwrap_or(0));
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: alloc_w,
+                Height: alloc_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .context("CreateTexture2D staging failed")?;
+            }
+            let tex = tex.ok_or_else(|| anyhow!("staging CreateTexture2D returned None"))?;
+            self.staging = Some((alloc_w, alloc_h, tex));
+        }
+
+        let staging = &self.staging.as_ref().unwrap().2;
+        let local_left = (clipped.x - self.desktop_rect.x) as u32;
+        let local_top = (clipped.y - self.desktop_rect.y) as u32;
+        let src_box = D3D11_BOX {
+            left: local_left,
+            top: local_top,
+            front: 0,
+            right: local_left + w,
+            bottom: local_top + h,
+            back: 1,
+        };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let row_bytes = (w as usize) * 4;
+        let row_step = if (w as usize) * (h as usize) > 1_000_000 { 2 } else { 1 };
+        const RGB_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
+        let mut hash: u64 = 0xcbf29ce484222325;
+
+        unsafe {
+            self.context.CopySubresourceRegion(
+                staging,
+                0,
+                0,
+                0,
+                0,
+                &self.gpu_cache,
+                0,
+                Some(&src_box),
+            );
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("D3D11 Map staging failed")?;
+
+            let src_ptr = mapped.pData as *const u8;
+            let src_pitch = mapped.RowPitch as usize;
+            let mut row = 0usize;
+            while row < (h as usize) {
+                let row_slice = std::slice::from_raw_parts(src_ptr.add(row * src_pitch), row_bytes);
+                for chunk in row_slice.chunks_exact(8) {
+                    let word = u64::from_ne_bytes(chunk.try_into().unwrap()) & RGB_MASK;
+                    hash ^= word;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                row += row_step;
+            }
+            self.context.Unmap(staging, 0);
+        }
+
+        Ok(hash)
+    }
 }
 
 /// Manages DXGI Desktop Duplication sessions across all attached monitors/GPUs.
@@ -478,15 +571,16 @@ impl DxgiManager {
                         access_lost = true;
                     }
                     if res.updated {
-                        any_updated = true;
-                        for dr in res.dirty_rects_screen {
-                            if let Some(reg) = region {
+                        if let Some(reg) = region {
+                            for dr in res.dirty_rects_screen {
                                 if let Some(clipped) = dr.intersect(reg) {
                                     all_dirty.push(clipped);
+                                    any_updated = true;
                                 }
-                            } else {
-                                all_dirty.push(dr);
                             }
+                        } else {
+                            any_updated = true;
+                            all_dirty.extend(res.dirty_rects_screen);
                         }
                     }
                 }
@@ -559,5 +653,71 @@ impl DxgiManager {
         }
 
         Ok(Some((canvas, dirty)))
+    }
+
+    /// Zero-allocation ROI pixel hash across intersecting DXGI outputs (drains queued DWM frames
+    /// without allocating or copying a full BGRA frame buffer).
+    pub fn hash_roi(&mut self, rect: Rect) -> Result<Option<u64>> {
+        if rect.is_empty() {
+            return Ok(None);
+        }
+        let (_updated, _dirty, access_lost) = self.poll_all(Some(rect), 0);
+        if access_lost {
+            return Err(anyhow!("DXGI access lost"));
+        }
+        let mut combined: u64 = 0xcbf29ce484222325;
+        let mut any = false;
+        for out in &mut self.outputs {
+            if out.desktop_rect.intersect(rect).is_some() {
+                if !out.has_valid_frame {
+                    return Ok(None);
+                }
+                let h = out.hash_roi(rect)?;
+                combined ^= h;
+                combined = combined.wrapping_mul(0x100000001b3);
+                any = true;
+            }
+        }
+        if any { Ok(Some(combined)) } else { Ok(None) }
+    }
+}
+
+/// Pure helper verifying whether any dirty rect intersects an optional ROI region.
+pub fn filter_dirty_rects_for_region(
+    dirty_rects: &[Rect],
+    region: Option<Rect>,
+) -> (bool, Vec<Rect>) {
+    if let Some(reg) = region {
+        let mut matched = Vec::new();
+        for &dr in dirty_rects {
+            if let Some(clipped) = dr.intersect(reg) {
+                matched.push(clipped);
+            }
+        }
+        (!matched.is_empty(), matched)
+    } else {
+        (!dirty_rects.is_empty(), dirty_rects.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_rect_filter_ignores_updates_outside_roi() {
+        let roi = Rect::new(200, 200, 800, 600);
+        let outside_clock = Rect::new(1500, 980, 120, 25);
+        let outside_other_app = Rect::new(0, 0, 190, 500);
+        let (hit_none, rects_none) =
+            filter_dirty_rects_for_region(&[outside_clock, outside_other_app], Some(roi));
+        assert!(!hit_none);
+        assert!(rects_none.is_empty());
+
+        let inside_text = Rect::new(250, 700, 400, 32);
+        let (hit_yes, rects_yes) =
+            filter_dirty_rects_for_region(&[outside_clock, inside_text], Some(roi));
+        assert!(hit_yes);
+        assert_eq!(rects_yes, vec![inside_text]);
     }
 }
