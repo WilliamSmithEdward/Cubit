@@ -957,9 +957,14 @@ impl Default for SettleOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchReflexRule {
     pub name: String,
-    /// Case-insensitive substrings; if any appears in newly rendered OCR lines, `actions` fire immediately.
+    /// Case-insensitive substrings; if any appears in newly rendered OCR lines (and no
+    /// `exclude_contains` substring matches that same line), `actions` fire immediately.
     #[serde(default)]
     pub match_contains: Vec<String>,
+    /// Optional case-insensitive exclusion substrings: a line matching any entry here will NOT
+    /// trigger this rule (e.g. match `"error"` while excluding `"0 errors"`).
+    #[serde(default)]
+    pub exclude_contains: Vec<String>,
     #[serde(default)]
     pub actions: Vec<Action>,
     /// Wake caller right after executing the reflex (default true). Set to false for continuous
@@ -972,6 +977,20 @@ pub struct WatchReflexRule {
     /// Maximum number of times this rule may fire during one watch call (0 = unlimited when `stop_after == false`).
     #[serde(default)]
     pub max_triggers: u32,
+}
+
+impl Default for WatchReflexRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            match_contains: Vec::new(),
+            exclude_contains: Vec::new(),
+            actions: Vec::new(),
+            stop_after: true,
+            cooldown_ms: 0,
+            max_triggers: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1022,6 +1041,11 @@ pub struct WatchRequest {
     /// until `max_wait_ms`.
     #[serde(default)]
     pub idle_wake_ms: Option<u64>,
+    /// When true, snapshots the current ROI as a fresh baseline right before `initial_actions`
+    /// instead of evaluating lines that arrived since the previous turn, and enforces `min_wait_ms`
+    /// strictly even when `initial_actions` is empty.
+    #[serde(default)]
+    pub reset_baseline: bool,
 }
 
 fn default_watch_max_wait_ms() -> u64 {
@@ -1049,6 +1073,7 @@ impl Default for WatchRequest {
             min_wait_ms: 0,
             post_match_ms: default_watch_post_match_ms(),
             idle_wake_ms: None,
+            reset_baseline: false,
         }
     }
 }

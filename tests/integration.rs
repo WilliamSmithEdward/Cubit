@@ -509,14 +509,16 @@ fn watch_multi_rule_continuous_and_stopping_reflexes() {
                     stop_after: false,
                     cooldown_ms: 50,
                     max_triggers: 1,
+                    ..Default::default()
                 },
                 cubit::types::WatchReflexRule {
                     name: "finish_at_2".into(),
                     match_contains: vec!["Count: 2".into(), "Count:2".into()],
-                    actions: vec![Action::UiaInvoke { ref_id: inc_ref }],
+                    actions: vec![Action::UiaInvoke { ref_id: inc_ref.clone() }],
                     stop_after: true,
                     cooldown_ms: 0,
                     max_triggers: 1,
+                    ..Default::default()
                 },
             ],
             max_wait_ms: 5000,
@@ -540,6 +542,29 @@ fn watch_multi_rule_continuous_and_stopping_reflexes() {
     assert_eq!(res.reflex_history[1].rule_name, "finish_at_2");
     assert!(res.reflex_history[1].stopped);
     assert_eq!(win.clicks(), 3, "expected 3 total clicks across init + 2 reflexes");
+
+    // Verify reset_baseline (`--fresh`): after "Count: 3" is already rendered on screen (in the
+    // inter-turn gap after finish_at_2 incremented 2 -> 3), a fresh watch for "Count: 3" MUST NOT
+    // match the stale already-visible line and should exit cleanly on idle_wake_ms!
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let fresh_res = engine
+        .watch(&cubit::types::WatchRequest {
+            target: ObserveTarget::WindowHwnd { hwnd: win.hwnd },
+            wake_on_contains: vec!["Count: 3".into(), "Count:3".into()],
+            max_wait_ms: 2000,
+            poll_interval_ms: 25,
+            min_wait_ms: 60,
+            idle_wake_ms: Some(220),
+            reset_baseline: true,
+            ..Default::default()
+        })
+        .expect("fresh watch");
+    assert!(
+        !fresh_res.matched && fresh_res.idle_timed_out,
+        "reset_baseline=true must ignore already-visible Count: 3 (got matched={} diff={:?})",
+        fresh_res.matched,
+        fresh_res.accumulated_diff_lines
+    );
 
     win.close();
 }

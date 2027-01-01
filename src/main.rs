@@ -204,6 +204,9 @@ enum Command {
         /// Quiet duration in ms after last visual update before finishing settlement (default 40)
         #[arg(long)]
         quiet_ms: Option<u64>,
+        /// Hard upper bound in ms for smart settlement (auto-scaled when omitted)
+        #[arg(long)]
+        max_wait_ms: Option<u64>,
         /// Observe all tracked workspace processes and return cross-process causal deltas
         #[arg(short, long)]
         workspace: bool,
@@ -279,10 +282,14 @@ enum Command {
         /// Local reflex UiaInvoke action `<ref>` fired immediately on --reflex-match (repeatable)
         #[arg(long = "reflex-invoke")]
         reflex_invokes: Vec<String>,
-        /// Multi-rule reflex spec (repeatable): `<name>[:continue[:<cooldown_ms>]]:<pat1>|<pat2>=><act1>;;<act2>`
+        /// Multi-rule reflex spec (repeatable):
+        /// `<name>[:continue[:<cooldown_ms>[:<max_triggers>]]]:<pat1>|<pat2>[|!<excl>]=><act1>;;<act2>`
         /// where each action is `@ref=text`, `@ref`, `key:<chord>`, or `sleep:<ms>`
         #[arg(long = "rule")]
         rules: Vec<String>,
+        /// Snapshot current ROI right before initial actions instead of evaluating inter-turn backlog
+        #[arg(long)]
+        fresh: bool,
         /// Max wall-clock wait in ms (default 12000)
         #[arg(long, default_value_t = 12000)]
         max_wait_ms: u64,
@@ -955,6 +962,7 @@ fn main() -> Result<()> {
             out,
             first_change_ms,
             quiet_ms,
+            max_wait_ms,
             workspace,
             diff,
             visual_audit,
@@ -1032,10 +1040,19 @@ fn main() -> Result<()> {
                 }
                 if let Some(fc) = first_change_ms {
                     req.settle.first_change_timeout_ms = *fc;
-                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(fc.saturating_add(400));
                 }
                 if let Some(q) = quiet_ms {
                     req.settle.quiet_ms = *q;
+                }
+                if let Some(mw) = max_wait_ms {
+                    req.settle.max_wait_ms = *mw;
+                } else if first_change_ms.is_some() || quiet_ms.is_some() {
+                    let headroom = req
+                        .settle
+                        .first_change_timeout_ms
+                        .saturating_add(req.settle.quiet_ms.saturating_mul(4))
+                        .max(1500);
+                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(headroom);
                 }
                 if *diff {
                     req.workspace.ax_format = AxFormat::Diff;
@@ -1105,10 +1122,19 @@ fn main() -> Result<()> {
                 }
                 if let Some(fc) = first_change_ms {
                     req.settle.first_change_timeout_ms = *fc;
-                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(fc.saturating_add(400));
                 }
                 if let Some(q) = quiet_ms {
                     req.settle.quiet_ms = *q;
+                }
+                if let Some(mw) = max_wait_ms {
+                    req.settle.max_wait_ms = *mw;
+                } else if first_change_ms.is_some() || quiet_ms.is_some() {
+                    let headroom = req
+                        .settle
+                        .first_change_timeout_ms
+                        .saturating_add(req.settle.quiet_ms.saturating_mul(4))
+                        .max(1500);
+                    req.settle.max_wait_ms = req.settle.max_wait_ms.max(headroom);
                 }
                 if *diff {
                     req.observe.ax_format = AxFormat::Diff;
@@ -1239,6 +1265,7 @@ fn main() -> Result<()> {
             reflex_sets,
             reflex_invokes,
             rules,
+            fresh,
             max_wait_ms,
             min_wait_ms,
             post_match_ms,
@@ -1284,6 +1311,7 @@ fn main() -> Result<()> {
                 reflex_rules.push(WatchReflexRule {
                     name: "cli_reflex".into(),
                     match_contains: reflex_matches.clone(),
+                    exclude_contains: Vec::new(),
                     actions: r_actions,
                     stop_after: true,
                     cooldown_ms: 0,
@@ -1307,6 +1335,7 @@ fn main() -> Result<()> {
                 min_wait_ms: *min_wait_ms,
                 post_match_ms: *post_match_ms,
                 idle_wake_ms: *idle_wake_ms,
+                reset_baseline: *fresh,
             };
 
             let val = call_daemon_or_local(&cli, "watch", serde_json::to_value(&req)?)?;
@@ -1695,12 +1724,14 @@ fn main() -> Result<()> {
 }
 
 /// Parses a compact CLI `--rule` specification:
-/// `<name>[:continue[:<cooldown_ms>]]:<pat1>|<pat2>=><act1>;;<act2>`
+/// `<name>[:continue[:<cooldown_ms>[:<max_triggers>]]]:<pat1>|<pat2>[|!<excl>]=><act1>;;<act2>`
 /// where each action is `@ref=text` (UiaSetValue), `@ref` (UiaInvoke), `key:<chord>`, or `sleep:<ms>`.
 fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
-    let (lhs, rhs) = spec
-        .split_once("=>")
-        .ok_or_else(|| anyhow!("--rule expects '<name>[:continue[:<cooldown_ms>]]:<pats>=><acts>', got '{spec}'"))?;
+    let (lhs, rhs) = spec.split_once("=>").ok_or_else(|| {
+        anyhow!(
+            "--rule expects '<name>[:continue[:<cooldown_ms>[:<max_triggers>]]]:<pats>=><acts>', got '{spec}'"
+        )
+    })?;
     let (name_raw, rest) = lhs
         .split_once(':')
         .ok_or_else(|| anyhow!("--rule missing ':' between rule name and patterns in '{spec}'"))?;
@@ -1711,12 +1742,22 @@ fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
 
     let mut stop_after = true;
     let mut cooldown_ms = 0u64;
+    let mut max_triggers = 0u32;
     let pats_str = if let Some(after_cont) = rest.strip_prefix("continue:") {
         stop_after = false;
         if let Some((maybe_ms, after_ms)) = after_cont.split_once(':') {
             if let Ok(ms) = maybe_ms.trim().parse::<u64>() {
                 cooldown_ms = ms;
-                after_ms
+                if let Some((maybe_max, after_max)) = after_ms.split_once(':') {
+                    if let Ok(mt) = maybe_max.trim().parse::<u32>() {
+                        max_triggers = mt;
+                        after_max
+                    } else {
+                        after_ms
+                    }
+                } else {
+                    after_ms
+                }
             } else {
                 after_cont
             }
@@ -1727,13 +1768,24 @@ fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
         rest
     };
 
-    let match_contains: Vec<String> = pats_str
-        .split('|')
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let mut match_contains = Vec::new();
+    let mut exclude_contains = Vec::new();
+    for raw_pat in pats_str.split('|') {
+        let p = raw_pat.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(ex) = p.strip_prefix('!') {
+            let ex = ex.trim();
+            if !ex.is_empty() {
+                exclude_contains.push(ex.to_string());
+            }
+        } else {
+            match_contains.push(p.to_string());
+        }
+    }
     if match_contains.is_empty() {
-        return Err(anyhow!("--rule '{name}' has no match patterns"));
+        return Err(anyhow!("--rule '{name}' has no positive match patterns"));
     }
 
     let mut actions = Vec::new();
@@ -1775,10 +1827,11 @@ fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
     Ok(WatchReflexRule {
         name: name.to_string(),
         match_contains,
+        exclude_contains,
         actions,
         stop_after,
         cooldown_ms,
-        max_triggers: 0,
+        max_triggers,
     })
 }
 
@@ -1796,17 +1849,19 @@ mod tests {
         assert_eq!(stop_rule.match_contains, vec!["Error", "Fatal"]);
         assert_eq!(stop_rule.actions.len(), 2);
 
-        let cont_rule = parse_watch_rule_spec("refresh:continue:1500:Ready=>key:Enter;;sleep:50")
-            .expect("parse continuous rule");
+        let cont_rule = parse_watch_rule_spec("refresh:continue:1500:3:Ready|!Not Ready=>key:Enter;;sleep:50")
+            .expect("parse continuous rule with max_triggers and exclusion");
         assert_eq!(cont_rule.name, "refresh");
         assert!(!cont_rule.stop_after);
         assert_eq!(cont_rule.cooldown_ms, 1500);
+        assert_eq!(cont_rule.max_triggers, 3);
         assert_eq!(cont_rule.match_contains, vec!["Ready"]);
+        assert_eq!(cont_rule.exclude_contains, vec!["Not Ready"]);
         assert_eq!(cont_rule.actions.len(), 2);
     }
 
     #[test]
-    fn parses_step_toggle_out_script_file_and_workspace_no_image() {
+    fn parses_step_toggle_out_max_wait_script_file_watch_fresh_and_workspace_no_image() {
         let step_cli = Cli::try_parse_from([
             "cubit",
             "step",
@@ -1816,20 +1871,40 @@ mod tests {
             "@e15",
             "--out",
             "shot.jpg",
+            "--max-wait-ms",
+            "2500",
         ])
-        .expect("parse step --toggle --invoke --out");
+        .expect("parse step --toggle --invoke --out --max-wait-ms");
         match step_cli.cmd {
             Command::Step {
                 toggle_refs,
                 invoke_refs,
                 out,
+                max_wait_ms,
                 ..
             } => {
                 assert_eq!(toggle_refs, vec!["@e14"]);
                 assert_eq!(invoke_refs, vec!["@e15"]);
                 assert_eq!(out, Some(PathBuf::from("shot.jpg")));
+                assert_eq!(max_wait_ms, Some(2500));
             }
             _ => panic!("expected Step command"),
+        }
+
+        let watch_cli = Cli::try_parse_from([
+            "cubit",
+            "watch",
+            "--fresh",
+            "--wake",
+            "Done",
+        ])
+        .expect("parse watch --fresh");
+        match watch_cli.cmd {
+            Command::Watch { fresh, wake_patterns, .. } => {
+                assert!(fresh);
+                assert_eq!(wake_patterns, vec!["Done"]);
+            }
+            _ => panic!("expected Watch command"),
         }
 
         let script_cli =
