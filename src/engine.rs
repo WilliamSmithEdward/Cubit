@@ -630,7 +630,7 @@ impl CubitEngine {
                                         let rem_nodes = (max_nodes as usize)
                                             .saturating_sub(snap.nodes.len())
                                             .max(10) as u32;
-                                        if let Ok(isl_snap) = self.uia.snapshot(
+                                        if let Ok(isl_snap) = self.snapshot_uia_island(
                                             UiaQueryOptions {
                                                 root_hwnd: isl_hwnd,
                                                 max_depth: uia_opts.max_depth,
@@ -1618,9 +1618,23 @@ impl CubitEngine {
                             300,
                         );
                     }
-                    if allow_unocclude && resolved.hwnd != 0 {
-                        if let Some(unocc) = self.maybe_unocclude_point(resolved.hwnd, resolved.center)? {
-                            warnings.push(unocc);
+                    if resolved.hwnd != 0 {
+                        // Child UIA islands (such as embedded WebView2 Chrome_WidgetWin_0 or
+                        // Ribbon NetUIHWND) must resolve to their top-level GA_ROOT HWND before
+                        // checking pump responsiveness or calling SetForegroundWindow/auto_unocclude.
+                        let root_hwnd = crate::introspect::windows::window_root_identity(resolved.hwnd)
+                            .map(|(r, _, _)| r)
+                            .unwrap_or(resolved.hwnd);
+                        if !crate::introspect::windows::is_window_responsive(root_hwnd, 20) {
+                            warnings.push(format!(
+                                "Warning: target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (check sibling processes for held locks)",
+                                root_hwnd
+                            ));
+                        }
+                        if allow_unocclude {
+                            if let Some(unocc) = self.maybe_unocclude_point(root_hwnd, resolved.center)? {
+                                warnings.push(unocc);
+                            }
                         }
                     }
                     let note = if warnings.is_empty() {
@@ -3532,7 +3546,7 @@ impl CubitEngine {
                                 let rem = (max_nodes as usize)
                                     .saturating_sub(snap.nodes.len())
                                     .max(10) as u32;
-                                if let Ok(isl_snap) = self.uia.snapshot(
+                                if let Ok(isl_snap) = self.snapshot_uia_island(
                                     UiaQueryOptions {
                                         root_hwnd: isl_hwnd,
                                         max_depth: 12,
@@ -4313,6 +4327,36 @@ impl CubitEngine {
             observation: None,
         })
     }
+
+    /// Snapshots an embedded composited UIA island (such as Chromium/WebView2 `Chrome_WidgetWin_0`
+    /// or `Chrome_RenderWidgetHostHWND`). When a cold Chromium/WebView2 surface wakes its lazy
+    /// accessibility tree on the very first UIA request and returns <=2 shell nodes, performs one
+    /// short bounded retry (35ms) so callers get the live DOM controls on the very first turn.
+    fn snapshot_uia_island(
+        &self,
+        opts: UiaQueryOptions,
+        hard_timeout_ms: u64,
+    ) -> Result<AxTreeSnapshot> {
+        let first = self.uia.snapshot(opts.clone(), hard_timeout_ms)?;
+        if first.nodes.len() <= 2 && !first.truncated && opts.root_hwnd != 0 {
+            let cls = crate::introspect::windows::get_window_class(
+                windows::Win32::Foundation::HWND(opts.root_hwnd as *mut std::ffi::c_void),
+            );
+            if is_lazy_composited_island_class(&cls) {
+                precise_sleep(Duration::from_millis(35));
+                if let Ok(second) = self.uia.snapshot(opts, hard_timeout_ms) {
+                    if second.nodes.len() > first.nodes.len() {
+                        return Ok(second);
+                    }
+                }
+            }
+        }
+        Ok(first)
+    }
+}
+
+fn is_lazy_composited_island_class(cls: &str) -> bool {
+    cls.starts_with("Chrome_") || cls.contains("WebView")
 }
 
 /// Extracts concise, high-signal semantic deltas between two snapshots of the same window
@@ -4392,5 +4436,20 @@ fn merge_notes(a: Option<String>, b: Option<String>) -> Option<String> {
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_lazy_composited_island_window_classes() {
+        assert!(is_lazy_composited_island_class("Chrome_WidgetWin_0"));
+        assert!(is_lazy_composited_island_class("Chrome_RenderWidgetHostHWND"));
+        assert!(is_lazy_composited_island_class("WebView2Host"));
+        assert!(!is_lazy_composited_island_class("Button"));
+        assert!(!is_lazy_composited_island_class("Edit"));
+        assert!(!is_lazy_composited_island_class("ToolbarWindow32"));
     }
 }

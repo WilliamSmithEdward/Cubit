@@ -183,7 +183,10 @@ enum Command {
         /// Shorthand zero-quoting action: UiaSetValue on `<ref>=<text>` (repeatable)
         #[arg(long = "set")]
         set_values: Vec<String>,
-        /// Shorthand zero-quoting action: UiaInvoke on `<ref>` (repeatable, runs after --set)
+        /// Shorthand zero-quoting action: UiaToggle on `<ref>` (repeatable, runs before --invoke)
+        #[arg(long = "toggle")]
+        toggle_refs: Vec<String>,
+        /// Shorthand zero-quoting action: UiaInvoke on `<ref>` (repeatable, runs after --set/--toggle)
         #[arg(long = "invoke")]
         invoke_refs: Vec<String>,
         /// Shorthand zero-quoting action: UiaSelect on `<ref>` (repeatable)
@@ -192,6 +195,9 @@ enum Command {
         /// Shorthand zero-quoting action: Click on `@eN` or `x,y` (repeatable)
         #[arg(long = "click")]
         click_targets: Vec<String>,
+        /// Output image file path for the post-step screenshot (or workspace contact sheet)
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Max wait in ms for first reaction during smart settlement (default 180; use e.g. 900 for network/MUD)
         #[arg(long)]
         first_change_ms: Option<u64>,
@@ -349,6 +355,9 @@ enum Command {
         /// Skip OS process forensics telemetry
         #[arg(long)]
         no_forensics: bool,
+        /// Skip contact sheet image capture (accepted for parity with observe/step)
+        #[arg(long)]
+        no_image: bool,
         /// Output path for contact sheet JPEG
         #[arg(long)]
         out: Option<PathBuf>,
@@ -402,7 +411,11 @@ enum Command {
     },
     /// Execute a local interwoven JSON ScriptRequest (actions, focus validation, branching, loops)
     Script {
-        json_payload: String,
+        /// Optional JSON string or @file.json for ScriptRequest
+        json_payload: Option<String>,
+        /// Read ScriptRequest JSON from a file path (avoids PowerShell inline quoting issues)
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Run live chaotic seeded Fuzz UI puzzle sandboxes (Tiers 1..=20) and profile solve latency
     Fuzz {
@@ -935,9 +948,11 @@ fn main() -> Result<()> {
             json_payload,
             file,
             set_values,
+            toggle_refs,
             invoke_refs,
             select_refs,
             click_targets,
+            out,
             first_change_ms,
             quiet_ms,
             workspace,
@@ -963,6 +978,11 @@ fn main() -> Result<()> {
                 shorthand_actions.push(Action::UiaSetValue {
                     ref_id: r.trim().to_string(),
                     value: val.to_string(),
+                });
+            }
+            for tr in toggle_refs {
+                shorthand_actions.push(Action::UiaToggle {
+                    ref_id: tr.trim().to_string(),
                 });
             }
             for ir in invoke_refs {
@@ -1023,7 +1043,30 @@ fn main() -> Result<()> {
                 if *visual_audit {
                     req.workspace.include_visual_audit = true;
                 }
-                let val = call_daemon_or_local(&cli, "step_workspace", serde_json::to_value(&req)?)?;
+                if out.is_some() {
+                    req.workspace.include_contact_sheet = true;
+                }
+                let mut val = call_daemon_or_local(&cli, "step_workspace", serde_json::to_value(&req)?)?;
+                if let Some(out_path) = out {
+                    if let Some(b64) = val
+                        .pointer("/observation/contact_sheet/base64")
+                        .and_then(|v| v.as_str())
+                    {
+                        let bytes = BASE64.decode(b64)?;
+                        fs::write(out_path, &bytes)?;
+                        eprintln!(
+                            "Saved workspace step contact sheet {} ({:.1} KB)",
+                            out_path.display(),
+                            bytes.len() as f64 / 1024.0
+                        );
+                    }
+                }
+                if let Some(cs) = val
+                    .pointer_mut("/observation/contact_sheet")
+                    .and_then(|i| i.as_object_mut())
+                {
+                    cs.insert("base64".into(), Value::String("<omitted>".into()));
+                }
                 if *as_json {
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
@@ -1097,10 +1140,26 @@ fn main() -> Result<()> {
                 if *no_uia {
                     req.observe.include_uia = false;
                 }
-                if *no_image {
+                if *no_image && out.is_none() {
                     req.observe.include_image = false;
+                } else if out.is_some() {
+                    req.observe.include_image = true;
                 }
                 let mut val = call_daemon_or_local(&cli, "step", serde_json::to_value(&req)?)?;
+                if let Some(out_path) = out {
+                    if let Some(b64) = val
+                        .pointer("/observation/image/base64")
+                        .and_then(|v| v.as_str())
+                    {
+                        let bytes = BASE64.decode(b64)?;
+                        fs::write(out_path, &bytes)?;
+                        eprintln!(
+                            "Saved {} ({:.1} KB)",
+                            out_path.display(),
+                            bytes.len() as f64 / 1024.0
+                        );
+                    }
+                }
                 if let Some(img) = val
                     .pointer_mut("/observation/image")
                     .and_then(|i| i.as_object_mut())
@@ -1311,6 +1370,7 @@ fn main() -> Result<()> {
             contact_sheet,
             visual_audit,
             no_forensics,
+            no_image,
             out,
             json: as_json,
         } => {
@@ -1334,7 +1394,7 @@ fn main() -> Result<()> {
                 process_names: parse_csv(procs),
                 authorized_only: !*all,
                 ax_format: if *diff { AxFormat::Diff } else { AxFormat::Compact },
-                include_contact_sheet: *contact_sheet || out.is_some(),
+                include_contact_sheet: out.is_some() || (*contact_sheet && !*no_image),
                 include_visual_audit: *visual_audit,
                 include_forensics: !*no_forensics,
                 ..Default::default()
@@ -1448,8 +1508,16 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             }
         }
-        Command::Script { json_payload } => {
-            let v = read_json_arg(json_payload)?;
+        Command::Script { json_payload, file } => {
+            let v: Value = if let Some(path) = file {
+                let text = fs::read_to_string(path)
+                    .map_err(|e| anyhow!("Failed to read --file '{}': {e}", path.display()))?;
+                serde_json::from_str(&text)?
+            } else if let Some(raw) = json_payload {
+                read_json_arg(raw)?
+            } else {
+                return Err(anyhow!("script requires either a JSON payload or --file <path>"));
+            };
             let req: ScriptRequest = serde_json::from_value(v)?;
             let val = call_daemon_or_local(&cli, "run_script", serde_json::to_value(&req)?)?;
             println!("{}", serde_json::to_string_pretty(&val)?);
@@ -1735,5 +1803,57 @@ mod tests {
         assert_eq!(cont_rule.cooldown_ms, 1500);
         assert_eq!(cont_rule.match_contains, vec!["Ready"]);
         assert_eq!(cont_rule.actions.len(), 2);
+    }
+
+    #[test]
+    fn parses_step_toggle_out_script_file_and_workspace_no_image() {
+        let step_cli = Cli::try_parse_from([
+            "cubit",
+            "step",
+            "--toggle",
+            "@e14",
+            "--invoke",
+            "@e15",
+            "--out",
+            "shot.jpg",
+        ])
+        .expect("parse step --toggle --invoke --out");
+        match step_cli.cmd {
+            Command::Step {
+                toggle_refs,
+                invoke_refs,
+                out,
+                ..
+            } => {
+                assert_eq!(toggle_refs, vec!["@e14"]);
+                assert_eq!(invoke_refs, vec!["@e15"]);
+                assert_eq!(out, Some(PathBuf::from("shot.jpg")));
+            }
+            _ => panic!("expected Step command"),
+        }
+
+        let script_cli =
+            Cli::try_parse_from(["cubit", "script", "--file", "payload.json"])
+                .expect("parse script --file");
+        match script_cli.cmd {
+            Command::Script { json_payload, file } => {
+                assert!(json_payload.is_none());
+                assert_eq!(file, Some(PathBuf::from("payload.json")));
+            }
+            _ => panic!("expected Script command"),
+        }
+
+        let ws_cli =
+            Cli::try_parse_from(["cubit", "workspace", "--pids", "1234", "--no-image"])
+                .expect("parse workspace --no-image");
+        match ws_cli.cmd {
+            Command::Workspace {
+                pids, no_image, ..
+            } => {
+                assert_eq!(pids.as_deref(), Some("1234"));
+                assert!(no_image);
+            }
+            _ => panic!("expected Workspace command"),
+        }
     }
 }
