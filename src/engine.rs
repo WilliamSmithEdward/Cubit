@@ -503,10 +503,12 @@ impl CubitEngine {
             && !active_window.as_ref().map(|w| w.is_minimized).unwrap_or(false);
 
         // Run Screen Capture and Cached UIA Traversal IN PARALLEL so total latency = max(capture, uia)!
+        // Skip SendMessageTimeoutW responsiveness check when neither pixel capture nor full UIA tree is requested.
         let target_responsive = target_hwnd == 0
+            || (!need_pixels && !want_uia)
             || (!diagnostics.target_window_hung
                 && crate::introspect::windows::is_window_responsive(target_hwnd, 25));
-        if target_hwnd != 0 && !target_responsive {
+        if target_hwnd != 0 && (need_pixels || want_uia) && !target_responsive {
             diagnostics.target_window_hung = true;
             diagnostics.warnings.push(format!(
                 "Target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (inspected via non-blocking kernel/DWM path)",
@@ -540,7 +542,8 @@ impl CubitEngine {
         } else {
             capture_rect
         };
-        let use_occluded_capture = target_hwnd != 0
+        let use_occluded_capture = need_pixels
+            && target_hwnd != 0
             && target_responsive
             && (opts.capture_occluded_window
                 || (explicit_window_target && Self::is_window_roi_occluded(target_hwnd, check_roi)));
@@ -3506,6 +3509,27 @@ impl CubitEngine {
                             stopped: true,
                             actions: reflex_actions.clone(),
                         });
+                        if !post_match.is_zero() {
+                            precise_sleep(post_match);
+                            if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
+                                total_uia_us += us;
+                                if h != last_hash {
+                                    node_name = resolved_name;
+                                    uia_reads += 1;
+                                    let cur_lines = split_uia_value_lines(&raw_val);
+                                    let diff =
+                                        extract_exact_text_diff_lines(&cur_known_lines, &cur_lines);
+                                    if !diff.is_empty() {
+                                        cur_known_lines = cur_lines;
+                                        self.last_uia_value_lines.lock().insert(
+                                            (target_hwnd, node_name.clone()),
+                                            cur_known_lines.clone(),
+                                        );
+                                        accumulated_diff_lines.extend(diff);
+                                    }
+                                }
+                            }
+                        }
                         return Ok(WatchResult {
                             matched: true,
                             idle_timed_out: false,
@@ -3801,14 +3825,6 @@ impl CubitEngine {
         } else {
             window_rect
         };
-        let use_occluded_settle = target_hwnd != 0
-            && (req.observe.capture_occluded_window
-                || (explicit_win
-                    && occ_check_roi
-                        .map(|r| Self::is_window_roi_occluded(target_hwnd, r))
-                        .unwrap_or(false)))
-            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
-
         let uia_value_settle_src: Option<String> = if req.settle.enabled
             && !req.observe.uia_read_values.is_empty()
             && !req.observe.include_image
@@ -3824,6 +3840,14 @@ impl CubitEngine {
         } else {
             None
         };
+        let use_occluded_settle = uia_value_settle_src.is_none()
+            && target_hwnd != 0
+            && (req.observe.capture_occluded_window
+                || (explicit_win
+                    && occ_check_roi
+                        .map(|r| Self::is_window_roi_occluded(target_hwnd, r))
+                        .unwrap_or(false)))
+            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
 
         let mut uia_value_sub: Option<crate::introspect::uia::UiaValueSubscription> = None;
         let mut uia_pre_lines: Vec<String> = Vec::new();
