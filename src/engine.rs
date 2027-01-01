@@ -421,7 +421,7 @@ impl CubitEngine {
     /// fast BGRA->JPEG/PNG encoding, native OCR (with reading-order stitching, ROI crop, and
     /// incremental diff), auto-occluded PrintWindow fallback, and anti-stall diagnostics.
     pub fn observe(&self, opts: &ObserveOptions) -> Result<ObserveResult> {
-        self.observe_inner(opts, None, false, None)
+        self.observe_inner(opts, None, false, None, None)
     }
 
     /// Checks 5 inset points (center + 4 corners) of `roi` (~8us total) so partial overlap along
@@ -458,6 +458,7 @@ impl CubitEngine {
         prefetched_frame: Option<(RawFrame, u64)>,
         prefetched_is_ocr_crop: bool,
         prefetched_ocr: Option<(OcrResult, u64)>,
+        mut prefetched_uia_value: Option<(String, UiaNodeValue)>,
     ) -> Result<ObserveResult> {
         let total_start = Instant::now();
         let mut timing = TimingBreakdown::default();
@@ -969,7 +970,13 @@ impl CubitEngine {
             if q.is_empty() {
                 continue;
             }
-            let res = if q.starts_with("@e") {
+            let res = if prefetched_uia_value
+                .as_ref()
+                .map(|(pq, _)| pq == q)
+                .unwrap_or(false)
+            {
+                Ok(prefetched_uia_value.take().unwrap().1)
+            } else if q.starts_with("@e") {
                 match self.resolve_ref_hwnd(q) {
                     Ok(rh) => {
                         if let Err(e) = self.enforce_observe_authorized(&opts.target, rh, "read_uia_value") {
@@ -3685,13 +3692,13 @@ impl CubitEngine {
         pre_lines: &[String],
         value_sub: Option<crate::introspect::uia::UiaValueSubscription>,
         opts: &SettleOptions,
-    ) -> (bool, bool, Option<u64>, u64) {
+    ) -> (bool, bool, Option<u64>, u64, Option<UiaNodeValue>) {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         let t0 = Instant::now();
         if !opts.enabled {
-            return (true, false, None, 0);
+            return (true, false, None, 0, None);
         }
 
         let is_ref = src.starts_with("@e");
@@ -3701,7 +3708,7 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let read_val = || -> Option<(u64, String)> {
+        let read_val = || -> Option<(u64, UiaNodeValue)> {
             let val = if is_ref {
                 self.uia
                     .read_value(Some(src.to_string()), target_hwnd, None, 250)
@@ -3713,7 +3720,7 @@ impl CubitEngine {
             };
             let mut hasher = DefaultHasher::new();
             val.value.hash(&mut hasher);
-            Some((hasher.finish(), val.value))
+            Some((hasher.finish(), val))
         };
 
         let first_wait = Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 3000));
@@ -3723,6 +3730,7 @@ impl CubitEngine {
         let poll_interval = Duration::from_millis(12);
 
         let mut last_hash = pre_hash;
+        let mut last_val: Option<UiaNodeValue> = None;
         let mut observed_change = false;
         let mut first_change_us: Option<u64> = None;
         let mut last_change_at = t0;
@@ -3730,9 +3738,9 @@ impl CubitEngine {
         loop {
             let elapsed = t0.elapsed();
             if elapsed >= max_wait {
-                return (false, observed_change, first_change_us, elapsed_us(t0));
+                return (false, observed_change, first_change_us, elapsed_us(t0), last_val);
             }
-            if let Some((h, raw_text)) = read_val() {
+            if let Some((h, val)) = read_val() {
                 if h != last_hash {
                     last_hash = h;
                     if !observed_change {
@@ -3743,24 +3751,27 @@ impl CubitEngine {
                     // Instant sentinel early exit (0 ms trailing quiet wait!) when a ready/prompt
                     // token appears on the newly appended trailing lines after `min_settle`.
                     if !stop_needles.is_empty() && elapsed >= min_settle {
-                        let cur_lines = split_uia_value_lines(&raw_text);
+                        let cur_lines = split_uia_value_lines(&val.value);
                         let diff = extract_exact_text_diff_lines(pre_lines, &cur_lines);
                         let hit = diff.iter().rev().take(2).any(|line| {
                             let low = line.to_ascii_lowercase();
                             stop_needles.iter().any(|n| low.contains(n.as_str()))
                         });
                         if hit {
-                            return (true, true, first_change_us, elapsed_us(t0));
+                            return (true, true, first_change_us, elapsed_us(t0), Some(val));
                         }
                     }
+                    last_val = Some(val);
+                } else if last_val.is_none() {
+                    last_val = Some(val);
                 }
             }
             if observed_change {
                 if elapsed >= min_settle && last_change_at.elapsed() >= quiet_ms {
-                    return (true, true, first_change_us, elapsed_us(t0));
+                    return (true, true, first_change_us, elapsed_us(t0), last_val);
                 }
             } else if elapsed >= first_wait {
-                return (true, false, None, elapsed_us(t0));
+                return (true, false, None, elapsed_us(t0), last_val);
             }
             if let Some(ref sub) = value_sub {
                 let rem_max = max_wait.saturating_sub(t0.elapsed());
@@ -3907,9 +3918,10 @@ impl CubitEngine {
         let actions_us = elapsed_us(t_act);
 
         let extract_only_roi = !req.observe.include_image && eff_crop.is_some();
+        let mut prefetched_uia_value: Option<(String, UiaNodeValue)> = None;
         let (settled, observed_change, first_change_us, settle_us, prefetched_frame, prefetched_ocr) =
             if let Some(ref src) = uia_value_settle_src {
-                let (s, o, f, su) = self.wait_until_settled_uia_value(
+                let (s, o, f, su, pv) = self.wait_until_settled_uia_value(
                     target_hwnd,
                     src,
                     pre_hash,
@@ -3917,6 +3929,9 @@ impl CubitEngine {
                     uia_value_sub,
                     &req.settle,
                 );
+                if let Some(v) = pv {
+                    prefetched_uia_value = Some((src.clone(), v));
+                }
                 (s, o, f, su, None, None)
             } else if req.settle.enabled && !req.settle.stop_on_ocr_contains.is_empty() {
                 if let Some(wr) = window_rect {
@@ -3995,6 +4010,7 @@ impl CubitEngine {
             prefetched_frame,
             prefetched_is_crop,
             prefetched_ocr,
+            prefetched_uia_value,
         )?;
         observation.timing.actions_us = actions_us;
         observation.timing.first_change_us = first_change_us;
