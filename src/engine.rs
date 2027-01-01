@@ -1471,7 +1471,14 @@ impl CubitEngine {
         if cfg.auto_unocclude {
             // Only unocclude if expected_root_hwnd is authorized; NEVER steal focus from or click an unauthorized window!
             if self.input.enforce_window_authorized(expected_root_hwnd, "auto_unocclude").is_ok() {
-                let _ = focus_window_hwnd(expected_root_hwnd);
+                // Never call focus_window_hwnd / SetForegroundWindow on a transient popup (`ComboLBox`,
+                // `#32768`, tooltip): activating a popup breaks Win32 capture and can dismiss it or strip
+                // topmost Z-order. Lift it above topmost parents with SWP_NOACTIVATE instead!
+                if crate::introspect::windows::is_transient_popup_window_hwnd(expected_root_hwnd) {
+                    crate::introspect::windows::raise_popup_noactivate(expected_root_hwnd);
+                } else {
+                    let _ = focus_window_hwnd(expected_root_hwnd);
+                }
                 precise_sleep(Duration::from_millis(4));
                 if let Some((now_top, _)) = crate::introspect::windows::fast_top_window_hwnd_pid_at_point(pt) {
                     if now_top == expected_root_hwnd {
@@ -1483,12 +1490,13 @@ impl CubitEngine {
                 }
             }
         }
-        let top_title = crate::introspect::windows::get_window_title(
-            windows::Win32::Foundation::HWND(top_hwnd as *mut std::ffi::c_void),
-        );
+        let top_h = windows::Win32::Foundation::HWND(top_hwnd as *mut std::ffi::c_void);
+        let top_title = crate::introspect::windows::get_window_title(top_h);
+        let exp_h = windows::Win32::Foundation::HWND(expected_root_hwnd as *mut std::ffi::c_void);
+        let exp_cls = crate::introspect::windows::get_window_class(exp_h);
         Ok(Some(format!(
-            "Warning: target point ({},{}) is occluded by window 0x{:X} \"{}\"",
-            pt.x, pt.y, top_hwnd, top_title
+            "Warning: target point ({},{}) on 0x{:X} [{}] is occluded by window 0x{:X} \"{}\"",
+            pt.x, pt.y, expected_root_hwnd, exp_cls, top_hwnd, top_title
         )))
     }
 
@@ -1496,14 +1504,26 @@ impl CubitEngine {
         &self,
         target: &ActionTarget,
     ) -> Result<(Point, Option<String>)> {
+        self.resolve_action_target_ex(target, true)
+    }
+
+    fn resolve_action_target_ex(
+        &self,
+        target: &ActionTarget,
+        allow_unocclude: bool,
+    ) -> Result<(Point, Option<String>)> {
         match target {
             ActionTarget::Point { x, y } => Ok((Point::new(*x, *y), None)),
             ActionTarget::WindowRelative { hwnd, rx, ry } => {
                 let pt = crate::introspect::windows::client_point_to_screen(*hwnd, *rx, *ry)?;
-                let root = crate::introspect::windows::window_root_identity(*hwnd)
-                    .map(|(r, _, _)| r)
-                    .unwrap_or(*hwnd);
-                let note = self.maybe_unocclude_point(root, pt)?;
+                let note = if allow_unocclude {
+                    let root = crate::introspect::windows::window_root_identity(*hwnd)
+                        .map(|(r, _, _)| r)
+                        .unwrap_or(*hwnd);
+                    self.maybe_unocclude_point(root, pt)?
+                } else {
+                    None
+                };
                 Ok((pt, note))
             }
             ActionTarget::Selector { selector } => {
@@ -1528,11 +1548,13 @@ impl CubitEngine {
                         root
                     ));
                 }
-                if let Some(unocc) = self.maybe_unocclude_point(root, center)? {
-                    warnings.push(unocc);
+                if allow_unocclude {
+                    if let Some(unocc) = self.maybe_unocclude_point(root, center)? {
+                        warnings.push(unocc);
+                    }
                 }
                 // Re-read live center if auto_unocclude shifted/restored the window!
-                let final_pt = if node.hwnd != 0 {
+                let final_pt = if allow_unocclude && node.hwnd != 0 {
                     node.ref_id
                         .as_deref()
                         .and_then(|rid| self.win32_fast.resolve_ref(rid))
@@ -1569,8 +1591,10 @@ impl CubitEngine {
                                 root_hwnd
                             ));
                         }
-                        if let Some(unocc) = self.maybe_unocclude_point(root_hwnd, fast.center)? {
-                            warnings.push(unocc);
+                        if allow_unocclude {
+                            if let Some(unocc) = self.maybe_unocclude_point(root_hwnd, fast.center)? {
+                                warnings.push(unocc);
+                            }
                         }
                     }
                     let note = if warnings.is_empty() {
@@ -1594,7 +1618,7 @@ impl CubitEngine {
                             300,
                         );
                     }
-                    if resolved.hwnd != 0 {
+                    if allow_unocclude && resolved.hwnd != 0 {
                         if let Some(unocc) = self.maybe_unocclude_point(resolved.hwnd, resolved.center)? {
                             warnings.push(unocc);
                         }
@@ -1721,7 +1745,7 @@ impl CubitEngine {
             Action::MouseUp { target, button } => finish("mouse_up", (|| {
                 let (pt, warn) = match target {
                     Some(t) => {
-                        let (p, w) = self.resolve_action_target(t)?;
+                        let (p, w) = self.resolve_action_target_ex(t, false)?;
                         (Some(p), w)
                     }
                     None => (None, None),
@@ -1737,7 +1761,7 @@ impl CubitEngine {
                 steps,
             } => finish("drag", (|| {
                 let (p0, w0) = self.resolve_action_target(from)?;
-                let (p1, w1) = self.resolve_action_target(to)?;
+                let (p1, w1) = self.resolve_action_target_ex(to, false)?;
                 let n = self.input.drag(p0, p1, *button, *duration_ms, *steps)?;
                 Ok((Some(p1), merge_notes(merge_notes(w0, w1), n)))
             })()),
@@ -1751,7 +1775,7 @@ impl CubitEngine {
                 steps,
             } => finish("staged_drag", (|| {
                 let (p0, w0) = self.resolve_action_target(from)?;
-                let (p_mid, w_mid) = self.resolve_action_target(hover_waypoint)?;
+                let (p_mid, w_mid) = self.resolve_action_target_ex(hover_waypoint, false)?;
                 let leg_ms = (*duration_ms / 2).max(14);
                 let _ = steps;
 
@@ -1763,7 +1787,8 @@ impl CubitEngine {
                         precise_sleep(Duration::from_millis((*hover_dwell_ms).min(2000)));
                     }
                     // Resolve `to` LIVE while the button is held down (discovers dynamic 5-zone docking compasses!).
-                    let (p_end, w_end) = self.resolve_action_target(to)?;
+                    // Never call focus_window_hwnd/auto_unocclude mid-drag or SetCapture gets cancelled!
+                    let (p_end, w_end) = self.resolve_action_target_ex(to, false)?;
                     let _ = self.input.move_mouse(p_end, leg_ms)?;
                     precise_sleep(Duration::from_millis(4));
                     let n_up = self.input.mouse_up(Some(p_end), *button)?;
@@ -4029,6 +4054,22 @@ impl CubitEngine {
             known_wins.insert(w.hwnd, (w, resp));
         }
 
+        // Prime ProcessForensicsTracker handles BEFORE initial_actions (expanding descendant PIDs
+        // when include_child_processes is enabled) so even an instant crash during initial_actions
+        // or inside a headless child process is caught with its exact NTSTATUS exit code!
+        let gcfg = self.input.get_guardrails();
+        if gcfg.include_child_processes && !tracked_pids.is_empty() {
+            let root_list: Vec<u32> = tracked_pids.iter().copied().collect();
+            for kid in self.forensics.expand_descendant_pids(&root_list) {
+                tracked_pids.insert(kid);
+            }
+        }
+        if req.wake_on_process_exit && !tracked_pids.is_empty() {
+            let blocked_empty: HashSet<u32> = HashSet::new();
+            let pid_list: Vec<u32> = tracked_pids.iter().copied().collect();
+            let _ = self.forensics.sample_pids(&pid_list, &blocked_empty);
+        }
+
         let t_act = Instant::now();
         let initial_actions = if req.initial_actions.is_empty() {
             Vec::new()
@@ -4045,10 +4086,12 @@ impl CubitEngine {
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
         let mut last_activity = watch_start;
         let mut polls = 0u32;
+        let mut all_events: Vec<WorkspaceWatchEvent> = Vec::new();
 
         while Instant::now() < deadline {
             polls += 1;
             let poll_t0 = Instant::now();
+            let mut last_ev_seq = self.events.current_seq();
             let cur_wins = self.collect_workspace_windows(
                 &req.pids,
                 &req.process_names,
@@ -4184,6 +4227,12 @@ impl CubitEngine {
                 }
             }
 
+            for ev in events {
+                if all_events.len() < 64 {
+                    all_events.push(ev);
+                }
+            }
+
             if let Some(reason) = trigger_reason {
                 if req.bookmark_flight_recorder && self.flight_recorder.is_running() {
                     self.flight_recorder.record_bookmark_if_running(
@@ -4210,7 +4259,7 @@ impl CubitEngine {
                     idle_timed_out: false,
                     trigger_reason: Some(reason),
                     initial_actions,
-                    events,
+                    events: all_events,
                     elapsed_us: elapsed_us(total_start),
                     actions_us,
                     polls,
@@ -4225,7 +4274,7 @@ impl CubitEngine {
                         idle_timed_out: true,
                         trigger_reason: None,
                         initial_actions,
-                        events: Vec::new(),
+                        events: all_events,
                         elapsed_us: elapsed_us(total_start),
                         actions_us,
                         polls,
@@ -4234,13 +4283,21 @@ impl CubitEngine {
                 }
             }
 
-            let rem_deadline = deadline.saturating_duration_since(Instant::now());
-            if rem_deadline.is_zero() {
-                break;
-            }
-            let spent = poll_t0.elapsed();
-            if spent < poll_dur {
-                precise_sleep((poll_dur - spent).min(rem_deadline));
+            // Event-driven sleep: wake within <=8ms when WinEventHook observes a window create,
+            // show, dialog, destroy, or watched-PID event instead of waiting full poll_interval_ms!
+            let sleep_until = (poll_t0 + poll_dur).min(deadline);
+            while Instant::now() < sleep_until {
+                let (ev_hit, next_seq) =
+                    self.events.has_workspace_event_since(last_ev_seq, &tracked_pids);
+                last_ev_seq = next_seq;
+                if ev_hit {
+                    break;
+                }
+                let rem = sleep_until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                precise_sleep(rem.min(Duration::from_millis(8)));
             }
         }
 
@@ -4249,7 +4306,7 @@ impl CubitEngine {
             idle_timed_out: false,
             trigger_reason: None,
             initial_actions,
-            events: Vec::new(),
+            events: all_events,
             elapsed_us: elapsed_us(total_start),
             actions_us,
             polls,

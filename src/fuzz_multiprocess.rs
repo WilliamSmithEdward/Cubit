@@ -1556,6 +1556,32 @@ unsafe extern "system" fn mp_dock_header_proc(
                 }
                 LRESULT(0)
             }
+            0x0215 /* WM_CAPTURECHANGED */ => {
+                // Standard Win32 SetCapture contract: if an async modal/popup steals capture
+                // mid-drag, abort the drag cleanly, dismiss any active compass popup, and snap
+                // the dragged header back to its starting slot.
+                let cancel_ctx = with_wrt(|rt| {
+                    if !rt.dragging_pane {
+                        return None;
+                    }
+                    rt.dragging_pane = false;
+                    let cp = rt.compass_popup_hwnd;
+                    rt.compass_popup_hwnd = 0;
+                    rt.compass_zones.clear();
+                    Some((rt.tier, cp))
+                })
+                .flatten();
+                if let Some((tier, cp)) = cancel_ctx {
+                    if cp != 0 {
+                        let _ = DestroyWindow(HWND(cp as *mut c_void));
+                    }
+                    let r = hwnd_screen_rect(raw);
+                    let bx = if tier == 18 { 20 } else { 18 };
+                    let by = if tier == 18 { 82 } else { 112 };
+                    let _ = MoveWindow(hwnd, bx, by, r.width, r.height, true);
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -1979,6 +2005,11 @@ unsafe extern "system" fn mp_main_proc(
                                 if !st.solved {
                                     if st.host_in_cell_edit {
                                         set_text_if_changed(status_h, "XLIDE_STATUS=HOST_EDIT_LOCKED");
+                                    } else if st.pane_docked_ok {
+                                        set_text_if_changed(
+                                            status_h,
+                                            &format!("DOCK_STATE=DOCKED_{}", st.target_compass_zone),
+                                        );
                                     } else if st.analyzer_diag_ready && st.analyzer_rev == st.editor_rev {
                                         set_text_if_changed(status_h, "XLIDE_STATUS=ANALYZER_READY");
                                     } else {
@@ -3479,7 +3510,26 @@ pub fn run_multiprocess_fuzz_puzzle(
                     .sum();
                 phases.modal_recovery_us += modal_us;
                 if !res.ok {
-                    return Err(anyhow!("Tier 20 4-process gauntlet failed: {:?}", res.error));
+                    let trace_tail: Vec<String> = res
+                        .trace
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .rev()
+                        .map(|t| {
+                            format!(
+                                "{}({}:{:?})",
+                                t.label,
+                                if t.ok { "ok" } else { "ERR" },
+                                t.detail
+                            )
+                        })
+                        .collect();
+                    return Err(anyhow!(
+                        "Tier 20 4-process gauntlet failed: {:?} | trace_tail=[{}]",
+                        res.error,
+                        trace_tail.join(" -> ")
+                    ));
                 }
                 let final_bus = cluster.bus.read_state();
                 notes.push(format!(

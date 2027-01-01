@@ -603,3 +603,150 @@ fn watch_workspace_detects_spawned_window_and_returns_live_diff() {
         spawned_hwnd
     );
 }
+
+#[test]
+fn flight_recorder_zero_starvation_and_prompt_stop() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let win = TestTargetWindow::spawn_topmost().expect("spawn topmost test target");
+    let engine = CubitEngine::new();
+    let region = cubit::introspect::windows::get_window_by_hwnd(win.hwnd)
+        .map(|w| w.rect)
+        .expect("target rect");
+
+    let st = engine.flight_recorder_start(cubit::types::FlightRecorderOptions {
+        max_frames: 8,
+        interval_ms: 80,
+        max_width: 640,
+        jpeg_quality: 75,
+        region: Some(region),
+    });
+    assert!(st.running);
+    assert_eq!(st.buffered_frames, 1, "start must record baseline frame");
+
+    // Foreground capture calls must NOT stall waiting on a long AcquireNextFrame lock held by FlightRecorder.
+    let mut max_cap_ms = 0u128;
+    for _ in 0..12 {
+        let t0 = std::time::Instant::now();
+        let _ = engine.capture.capture_rect(region).expect("capture_rect");
+        max_cap_ms = max_cap_ms.max(t0.elapsed().as_millis());
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    assert!(
+        max_cap_ms < 50,
+        "FlightRecorder starved foreground capture_rect (max={}ms)",
+        max_cap_ms
+    );
+
+    let t_stop = std::time::Instant::now();
+    let stopped = engine.flight_recorder_stop();
+    let stop_ms = t_stop.elapsed().as_millis();
+    assert!(!stopped.running);
+    assert!(
+        stop_ms < 75,
+        "FlightRecorder stop() should return promptly in <=20ms slices (took {}ms)",
+        stop_ms
+    );
+
+    win.close();
+}
+
+#[test]
+fn watch_workspace_catches_process_exit_and_wakes_fast_via_winevent() {
+    let _ui_guard = LIVE_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = CubitEngine::new();
+
+    // 1. Spawn a real child process kept alive solely by open piped stdin, then close stdin after 100ms.
+    let mut child = std::process::Command::new("cmd.exe")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn cmd.exe child");
+    let child_pid = child.id();
+    let stdin_pipe = child.stdin.take().expect("piped stdin");
+
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(stdin_pipe);
+    });
+
+    let res = engine
+        .watch_workspace(&cubit::types::WorkspaceWatchRequest {
+            pids: vec![child_pid],
+            authorized_only: false,
+            wake_on_new_window: false,
+            wake_on_window_close: false,
+            wake_on_hang: false,
+            wake_on_process_exit: true,
+            observe_on_wake: false,
+            max_wait_ms: 4000,
+            poll_interval_ms: 25,
+            ..Default::default()
+        })
+        .expect("watch_workspace process_exit");
+
+    let _ = killer.join();
+    let _ = child.wait();
+
+    assert!(res.matched, "watch_workspace must detect headless child process exit");
+    assert!(
+        res.events.iter().any(|e| matches!(
+            e,
+            cubit::types::WorkspaceWatchEvent::ProcessExited { pid, .. } if *pid == child_pid
+        )),
+        "expected ProcessExited for pid {}, got {:?}",
+        child_pid,
+        res.events
+    );
+
+    // 2. Verify non-waking window events are preserved when idle_wake_ms expires cleanly!
+    let my_pid = std::process::id();
+    engine.set_guardrails(GuardrailsConfig {
+        require_authorization: true,
+        authorized_pids: vec![my_pid],
+        ..Default::default()
+    });
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let win = TestTargetWindow::spawn().expect("spawn delayed window");
+        let _ = ready_tx.send(win.hwnd);
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        win.close();
+    });
+
+    let idle_res = engine
+        .watch_workspace(&cubit::types::WorkspaceWatchRequest {
+            pids: vec![my_pid],
+            authorized_only: true,
+            wake_on_new_window: false,
+            wake_on_window_close: false,
+            wake_on_hang: false,
+            wake_on_process_exit: false,
+            wake_on_title_contains: vec!["NEVER_MATCH_TITLE_999".into()],
+            observe_on_wake: false,
+            max_wait_ms: 3000,
+            poll_interval_ms: 25,
+            idle_wake_ms: Some(220),
+            ..Default::default()
+        })
+        .expect("idle_wake watch_workspace");
+
+    let spawned_hwnd = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("receive spawned hwnd");
+    let _ = done_tx.send(());
+    let _ = spawner.join();
+
+    assert!(!idle_res.matched, "should not match nonexistent title");
+    assert!(idle_res.idle_timed_out, "should wake via idle_wake_ms");
+    assert!(
+        idle_res.events.iter().any(|e| matches!(
+            e,
+            cubit::types::WorkspaceWatchEvent::WindowOpened { hwnd, .. } if *hwnd == spawned_hwnd
+        )),
+        "non-waking WindowOpened event must be preserved on idle_wake exit, got {:?}",
+        idle_res.events
+    );
+}

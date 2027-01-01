@@ -212,6 +212,31 @@ impl EventMonitor {
         (matched, cur)
     }
 
+    /// Checks whether any window-lifecycle event (`window_created`, `window_shown`, `dialog_start`,
+    /// `window_destroyed`, `foreground_changed`) or any event from `tracked_pids` occurred since
+    /// `since_seq`, returning `(matched, latest_global_seq)` for sub-10ms `watch_workspace` wakeups.
+    pub fn has_workspace_event_since(
+        &self,
+        since_seq: u64,
+        tracked_pids: &std::collections::HashSet<u32>,
+    ) -> (bool, u64) {
+        let log = global_log();
+        let cur = log.seq.load(Ordering::Acquire);
+        if cur == since_seq {
+            return (false, cur);
+        }
+        let guard = log.events.lock();
+        let matched = guard.iter().rev().take_while(|e| e.seq > since_seq).any(|e| {
+            tracked_pids.is_empty()
+                || tracked_pids.contains(&e.pid)
+                || matches!(
+                    e.kind.as_str(),
+                    "window_created" | "window_shown" | "dialog_start" | "window_destroyed"
+                )
+        });
+        (matched, cur)
+    }
+
     /// Returns events newer than the last drain call and advances the read cursor.
     pub fn drain_recent(&self, max_items: usize) -> Vec<DesktopEvent> {
         let since = self.last_read_seq.load(Ordering::Acquire);
