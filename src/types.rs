@@ -377,6 +377,11 @@ pub struct ObserveOptions {
     /// `ValuePattern` text (preserving newlines) should be read and returned in `uia_values`.
     #[serde(default)]
     pub uia_read_values: Vec<String>,
+    /// When true, each entry in `uia_read_values` returns only newly appended/changed lines
+    /// since the last UIA value read for that `(hwnd, node_name)` (ideal for large 300-5000 line
+    /// rolling buffers).
+    #[serde(default)]
+    pub uia_read_value_diff: bool,
     /// When targeting a specific window, use PrintWindow(PW_RENDERFULLCONTENT) to capture it even if occluded.
     #[serde(default)]
     pub capture_occluded_window: bool,
@@ -430,6 +435,7 @@ impl Default for ObserveOptions {
             ocr_diff: false,
             auto_ocr_fallback: true,
             uia_read_values: Vec::new(),
+            uia_read_value_diff: false,
             capture_occluded_window: false,
             include_events: true,
             include_windows: false,
