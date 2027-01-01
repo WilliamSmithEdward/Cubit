@@ -17,27 +17,29 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
     ExpandCollapseState_LeafNode, ExpandCollapseState_PartiallyExpanded, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollItemPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope, TreeScope_Children,
-    TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
+    IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ToggleState_Indeterminate,
+    ToggleState_Off, ToggleState_On, TreeScope, TreeScope_Children, TreeScope_Element,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
     UIA_ButtonControlTypeId, UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
     UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
     UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
     UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
     UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
@@ -46,7 +48,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
     UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, Interface, VARIANT, implement};
 
 #[derive(Debug, Clone)]
 pub struct UiaQueryOptions {
@@ -124,6 +126,72 @@ enum UiaCommand {
         name_contains: Option<String>,
         reply: Sender<Result<UiaNodeValue>>,
     },
+    SubscribeValueChanged {
+        ref_id: Option<String>,
+        root_hwnd: u64,
+        name_contains: Option<String>,
+        notify_tx: Sender<()>,
+        reply: Sender<Result<u64>>,
+    },
+    UnsubscribeValueChanged {
+        sub_id: u64,
+    },
+}
+
+#[implement(IUIAutomationPropertyChangedEventHandler)]
+struct ValueChangedHandler {
+    notify_tx: Sender<()>,
+}
+
+impl IUIAutomationPropertyChangedEventHandler_Impl for ValueChangedHandler_Impl {
+    fn HandlePropertyChangedEvent(
+        &self,
+        _sender: Option<&IUIAutomationElement>,
+        propertyid: UIA_PROPERTY_ID,
+        _newvalue: &VARIANT,
+    ) -> windows::core::Result<()> {
+        if propertyid == UIA_ValueValuePropertyId {
+            let _ = self.notify_tx.try_send(());
+        }
+        Ok(())
+    }
+}
+
+/// RAII subscription to `UIA_ValueValuePropertyId` change events on a single UIA element.
+/// Automatically unregisters the COM event handler when dropped.
+pub struct UiaValueSubscription {
+    tx: Sender<UiaCommand>,
+    sub_id: u64,
+    rx: Receiver<()>,
+}
+
+impl UiaValueSubscription {
+    /// Blocks until a `UIA_ValueValuePropertyId` event arrives or `timeout` elapses.
+    /// Returns `true` if woken by an event, `false` on timeout.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            let mut got = false;
+            while self.rx.try_recv().is_ok() {
+                got = true;
+            }
+            return got;
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(()) => {
+                while self.rx.try_recv().is_ok() {}
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for UiaValueSubscription {
+    fn drop(&mut self) {
+        let _ = self
+            .tx
+            .try_send(UiaCommand::UnsubscribeValueChanged { sub_id: self.sub_id });
+    }
 }
 
 struct CachedRef {
@@ -259,6 +327,36 @@ impl UiaClient {
         rrx.recv_timeout(Duration::from_millis(timeout_ms.max(150)))
             .map_err(|_| anyhow!("UIA read_value timed out"))?
     }
+
+    /// Subscribes to event-driven `UIA_ValueValuePropertyId` notifications on a single UIA
+    /// `ValuePattern` element (resolved by `@eN` ref or `name_contains` under `root_hwnd`).
+    pub fn subscribe_value_changed(
+        &self,
+        ref_id: Option<String>,
+        root_hwnd: u64,
+        name_contains: Option<String>,
+        timeout_ms: u64,
+    ) -> Result<UiaValueSubscription> {
+        let (notify_tx, notify_rx) = bounded::<()>(1);
+        let (rtx, rrx) = bounded(1);
+        self.tx
+            .send(UiaCommand::SubscribeValueChanged {
+                ref_id,
+                root_hwnd,
+                name_contains,
+                notify_tx,
+                reply: rtx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        let sub_id = rrx
+            .recv_timeout(Duration::from_millis(timeout_ms.max(150)))
+            .map_err(|_| anyhow!("UIA subscribe_value_changed timed out"))??;
+        Ok(UiaValueSubscription {
+            tx: self.tx.clone(),
+            sub_id,
+            rx: notify_rx,
+        })
+    }
 }
 
 fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>) {
@@ -299,6 +397,10 @@ fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<
                 UiaCommand::ReadValue { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
                 }
+                UiaCommand::SubscribeValueChanged { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
+                }
+                UiaCommand::UnsubscribeValueChanged { .. } => {}
             },
             Some(st) => match cmd {
                 UiaCommand::Snapshot { opts, reply } => {
@@ -342,11 +444,30 @@ fn uia_worker_main(rx: Receiver<UiaCommand>, ref_hwnd_cache: Arc<RwLock<HashMap<
                         name_contains.as_deref(),
                     ));
                 }
+                UiaCommand::SubscribeValueChanged {
+                    ref_id,
+                    root_hwnd,
+                    name_contains,
+                    notify_tx,
+                    reply,
+                } => {
+                    let _ = reply.send(st.subscribe_value_changed(
+                        ref_id.as_deref(),
+                        root_hwnd,
+                        name_contains.as_deref(),
+                        notify_tx,
+                    ));
+                }
+                UiaCommand::UnsubscribeValueChanged { sub_id } => {
+                    st.unsubscribe_value_changed(sub_id);
+                }
             },
         }
     }
 
-    drop(state);
+    if let Some(mut st) = state {
+        st.unsubscribe_all_value_changed();
+    }
     unsafe {
         CoUninitialize();
     }
@@ -370,6 +491,8 @@ struct UiaWorkerState {
     /// and budgeted BFS `TreeScope_Children`.
     perf_hints: HashMap<u64, HwndPerfHint>,
     ref_hwnd_cache: Arc<RwLock<HashMap<String, u64>>>,
+    next_sub_id: u64,
+    value_subs: HashMap<u64, (IUIAutomationElement, IUIAutomationPropertyChangedEventHandler)>,
 }
 
 impl UiaWorkerState {
@@ -407,6 +530,8 @@ impl UiaWorkerState {
             generations: VecDeque::with_capacity(4),
             perf_hints: HashMap::new(),
             ref_hwnd_cache,
+            next_sub_id: 1,
+            value_subs: HashMap::new(),
         })
     }
 
@@ -906,25 +1031,17 @@ impl UiaWorkerState {
         }
     }
 
-    fn read_value(
+    fn resolve_value_cached_key(
         &mut self,
         ref_id: Option<&str>,
         root_hwnd: u64,
         name_contains: Option<&str>,
-    ) -> Result<UiaNodeValue> {
-        let start = Instant::now();
+    ) -> Result<String> {
         if let Some(rid) = ref_id {
-            let c = self
-                .lookup_cached_ref_mut(rid)
-                .ok_or_else(|| anyhow!("Ref '{rid}' not found (run observe first)"))?;
-            let value = Self::read_raw_value_from_cached(c)?;
-            return Ok(UiaNodeValue {
-                ref_id: c.node.ref_id.clone().or_else(|| Some(rid.to_string())),
-                name: c.node.name.clone(),
-                control_type: c.node.control_type.clone(),
-                value,
-                elapsed_us: elapsed_us(start),
-            });
+            if self.lookup_cached_ref_mut(rid).is_some() {
+                return Ok(rid.to_string());
+            }
+            return Err(anyhow!("Ref '{rid}' not found (run observe first)"));
         }
 
         let needle = name_contains
@@ -974,24 +1091,84 @@ impl UiaWorkerState {
             }
         };
 
-        let key = matched_key.ok_or_else(|| {
+        matched_key.ok_or_else(|| {
             anyhow!(
                 "No UIA Value node matching '{}' found in HWND 0x{:X}",
                 name_contains.unwrap_or(""),
                 root_hwnd
             )
-        })?;
+        })
+    }
+
+    fn read_value(
+        &mut self,
+        ref_id: Option<&str>,
+        root_hwnd: u64,
+        name_contains: Option<&str>,
+    ) -> Result<UiaNodeValue> {
+        let start = Instant::now();
+        let key = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
         let c = self
             .lookup_cached_ref_mut(&key)
             .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?;
         let value = Self::read_raw_value_from_cached(c)?;
         Ok(UiaNodeValue {
-            ref_id: c.node.ref_id.clone(),
+            ref_id: c.node.ref_id.clone().or_else(|| Some(key)),
             name: c.node.name.clone(),
             control_type: c.node.control_type.clone(),
             value,
             elapsed_us: elapsed_us(start),
         })
+    }
+
+    fn subscribe_value_changed(
+        &mut self,
+        ref_id: Option<&str>,
+        root_hwnd: u64,
+        name_contains: Option<&str>,
+        notify_tx: Sender<()>,
+    ) -> Result<u64> {
+        let key = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
+        let elem = self
+            .lookup_cached_ref_mut(&key)
+            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?
+            .element
+            .clone();
+        let handler: IUIAutomationPropertyChangedEventHandler =
+            ValueChangedHandler { notify_tx }.into();
+        let props = [UIA_ValueValuePropertyId];
+        unsafe {
+            self.uia
+                .AddPropertyChangedEventHandlerNativeArray(
+                    &elem,
+                    TreeScope_Element,
+                    None,
+                    &handler,
+                    &props,
+                )
+                .map_err(|e| anyhow!("AddPropertyChangedEventHandlerNativeArray failed: {e}"))?;
+        }
+        let sub_id = self.next_sub_id;
+        self.next_sub_id = self.next_sub_id.wrapping_add(1).max(1);
+        self.value_subs.insert(sub_id, (elem, handler));
+        Ok(sub_id)
+    }
+
+    fn unsubscribe_value_changed(&mut self, sub_id: u64) {
+        if let Some((elem, handler)) = self.value_subs.remove(&sub_id) {
+            unsafe {
+                let _ = self.uia.RemovePropertyChangedEventHandler(&elem, &handler);
+            }
+        }
+    }
+
+    fn unsubscribe_all_value_changed(&mut self) {
+        let subs: Vec<_> = self.value_subs.drain().collect();
+        for (_, (elem, handler)) in subs {
+            unsafe {
+                let _ = self.uia.RemovePropertyChangedEventHandler(&elem, &handler);
+            }
+        }
     }
 }
 
