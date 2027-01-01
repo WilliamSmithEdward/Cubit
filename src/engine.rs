@@ -30,8 +30,8 @@ use crate::types::{
     FlightRecorderOptions, FlightRecorderStatus, GuardrailsConfig, ImageFormat, IntrospectMode,
     MonitorInfo, ObserveOptions, ObserveResult, ObserveTarget, OcrResult, OverlayMode,
     PixelProbeResult, Point, Rect, ReflexTriggerEvent, SettleOptions, StepRequest, StepResult,
-    TimingBreakdown, VisualAnomaly, WaitCondition, WaitResult, WatchRequest, WatchResult,
-    WindowInfo, WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest,
+    TimingBreakdown, UiaNodeValue, VisualAnomaly, WaitCondition, WaitResult, WatchRequest,
+    WatchResult, WindowInfo, WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest,
     WorkspaceStepResult, WorkspaceWatchEvent, WorkspaceWatchRequest, WorkspaceWatchResult,
     WorkspaceWindowEntry, elapsed_us, now_unix_ms, resolve_effective_ocr_crop,
 };
@@ -58,6 +58,7 @@ pub struct CubitEngine {
     last_ax_sig: AtomicU64,
     last_workspace_ax: Mutex<HashMap<u64, (WindowInfo, AxTreeSnapshot)>>,
     last_ocr_lines: Mutex<HashMap<u64, Vec<String>>>,
+    last_uia_value_lines: Mutex<HashMap<(u64, String), Vec<String>>>,
     last_ocr_cache: Mutex<HashMap<u64, OcrFrameCache>>,
     no_op_streak: AtomicU32,
     self_elevated: bool,
@@ -79,6 +80,7 @@ impl CubitEngine {
             last_ax_sig: AtomicU64::new(0),
             last_workspace_ax: Mutex::new(HashMap::new()),
             last_ocr_lines: Mutex::new(HashMap::new()),
+            last_uia_value_lines: Mutex::new(HashMap::new()),
             last_ocr_cache: Mutex::new(HashMap::new()),
             no_op_streak: AtomicU32::new(0),
             self_elevated: is_current_process_elevated(),
@@ -493,7 +495,9 @@ impl CubitEngine {
             }
         }
 
-        let need_pixels = opts.include_image || opts.include_ocr || opts.auto_ocr_fallback;
+        let need_pixels = opts.include_image
+            || opts.include_ocr
+            || (opts.auto_ocr_fallback && (opts.include_uia || diagnostics.target_window_hung));
         let want_uia = opts.include_uia
             && !diagnostics.target_window_hung
             && !active_window.as_ref().map(|w| w.is_minimized).unwrap_or(false);
@@ -956,6 +960,38 @@ impl CubitEngine {
             (None, None)
         };
 
+        let mut uia_values: Vec<UiaNodeValue> = Vec::new();
+        for raw_q in &opts.uia_read_values {
+            let q = raw_q.trim();
+            if q.is_empty() {
+                continue;
+            }
+            let res = if q.starts_with("@e") {
+                match self.resolve_ref_hwnd(q) {
+                    Ok(rh) => {
+                        if let Err(e) = self.enforce_observe_authorized(&opts.target, rh, "read_uia_value") {
+                            Err(e)
+                        } else {
+                            self.uia.read_value(Some(q.to_string()), target_hwnd, None, 400)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.uia.read_value(None, target_hwnd, Some(q.to_string()), 400)
+            };
+            match res {
+                Ok(v) => {
+                    self.last_uia_value_lines.lock().insert(
+                        (target_hwnd, v.name.clone()),
+                        split_uia_value_lines(&v.value),
+                    );
+                    uia_values.push(v);
+                }
+                Err(e) => diagnostics.warnings.push(format!("uia_read_value({q}): {e}")),
+            }
+        }
+
         timing.total_us = elapsed_us(total_start);
 
         Ok(ObserveResult {
@@ -975,6 +1011,7 @@ impl CubitEngine {
             ax_tree: ax_tree_out,
             ocr,
             ocr_diff_text,
+            uia_values,
             events,
             image: encoded_image,
             diagnostics,
@@ -2692,6 +2729,14 @@ impl CubitEngine {
         let resolved = resolve_observe_target(&req.target, &self.uia)?;
         self.enforce_observe_authorized(&req.target, resolved.target_hwnd, "watch")?;
         let target_hwnd = resolved.target_hwnd;
+        if let Some(src) = req
+            .uia_value_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self.watch_uia_value(req, target_hwnd, src, total_start);
+        }
         let window_rect = resolved.capture_rect;
         let eff_crop = resolve_effective_ocr_crop(req.ocr_crop, req.ocr_crop_norm, window_rect);
         let roi_screen = match eff_crop {
@@ -3191,6 +3236,410 @@ impl CubitEngine {
         })
     }
 
+    /// Zero-OCR, background-safe watch loop that polls a UIA `ValuePattern` node directly
+    /// (e.g., an AccessKit/WinUI/ARIA live text buffer) instead of capturing pixels or running OCR.
+    fn watch_uia_value(
+        &self,
+        req: &WatchRequest,
+        target_hwnd: u64,
+        src: &str,
+        total_start: Instant,
+    ) -> Result<WatchResult> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let is_ref = src.starts_with("@e");
+        if is_ref {
+            let rh = self.resolve_ref_hwnd(src)?;
+            self.enforce_observe_authorized(&req.target, rh, "watch_uia_value")?;
+        }
+        let read_raw = || -> Result<(u64, String, String, u64)> {
+            let val = if is_ref {
+                self.uia.read_value(Some(src.to_string()), target_hwnd, None, 400)?
+            } else {
+                self.uia.read_value(None, target_hwnd, Some(src.to_string()), 400)?
+            };
+            let mut hasher = DefaultHasher::new();
+            val.value.hash(&mut hasher);
+            let h = hasher.finish();
+            Ok((h, val.name, val.value, val.elapsed_us))
+        };
+
+        let mut total_uia_us = 0u64;
+        let mut uia_reads = 0u32;
+        let mut frames_polled = 0u32;
+
+        // Read once up front to resolve the canonical node name (so `@e56` and `"Terminal output"`
+        // share the same `(hwnd, node_name)` baseline with `observe`/`step --read-value`) and to
+        // capture the pre-action snapshot when `reset_baseline` or cold start applies.
+        let mut node_name = src.to_string();
+        let mut last_hash = 0u64;
+        let mut cur_known_lines: Vec<String> = Vec::new();
+        let mut had_prior_baseline = false;
+
+        if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
+            total_uia_us += us;
+            uia_reads += 1;
+            node_name = resolved_name;
+            if !req.reset_baseline {
+                if let Some(prev) = self
+                    .last_uia_value_lines
+                    .lock()
+                    .get(&(target_hwnd, node_name.clone()))
+                    .cloned()
+                {
+                    if !prev.is_empty() {
+                        cur_known_lines = prev;
+                        had_prior_baseline = true;
+                    }
+                }
+            }
+            if cur_known_lines.is_empty() {
+                last_hash = h;
+                cur_known_lines = split_uia_value_lines(&raw_val);
+                self.last_uia_value_lines
+                    .lock()
+                    .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
+            }
+        } else if !req.reset_baseline {
+            if let Some(prev) = self
+                .last_uia_value_lines
+                .lock()
+                .get(&(target_hwnd, node_name.clone()))
+                .cloned()
+            {
+                if !prev.is_empty() {
+                    cur_known_lines = prev;
+                    had_prior_baseline = true;
+                }
+            }
+        }
+
+        let t_act = Instant::now();
+        let initial_actions = if req.initial_actions.is_empty() {
+            Vec::new()
+        } else {
+            self.execute_actions(&req.initial_actions)
+        };
+        let actions_us = elapsed_us(t_act);
+
+        let watch_start = Instant::now();
+        let deadline =
+            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+        let poll_ms = req.poll_interval_ms.clamp(8, 250);
+        let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
+        let post_match = Duration::from_millis(req.post_match_ms.min(500));
+
+        let wake_needles: Vec<(String, String)> = req
+            .wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
+            .reflex_rules
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                (
+                    idx,
+                    r.match_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                    r.exclude_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let mut accumulated_diff_lines: Vec<String> = Vec::new();
+        let mut pending_eval =
+            !req.reset_baseline && had_prior_baseline && req.initial_actions.is_empty();
+        let idle_wake_dur = req
+            .idle_wake_ms
+            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+        let mut last_new_line_at = watch_start;
+        let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
+        let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
+        let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
+        let fast_path = Some("uia_value".to_string());
+
+        while Instant::now() < deadline {
+            frames_polled += 1;
+            let poll_t0 = Instant::now();
+
+            let mut fresh: Vec<String> = Vec::new();
+            if pending_eval || watch_start.elapsed() >= min_wait {
+                if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
+                    total_uia_us += us;
+                    if pending_eval || h != last_hash {
+                        pending_eval = false;
+                        last_hash = h;
+                        node_name = resolved_name;
+                        uia_reads += 1;
+                        let cur_lines = split_uia_value_lines(&raw_val);
+                        let diff = extract_exact_text_diff_lines(&cur_known_lines, &cur_lines);
+                        if !diff.is_empty() {
+                            cur_known_lines = cur_lines;
+                            self.last_uia_value_lines.lock().insert(
+                                (target_hwnd, node_name.clone()),
+                                cur_known_lines.clone(),
+                            );
+                            accumulated_diff_lines.extend(diff.iter().cloned());
+                            fresh = diff;
+                        }
+                    }
+                }
+            }
+
+            if !fresh.is_empty() {
+                last_new_line_at = Instant::now();
+                let fresh_low: Vec<String> =
+                    fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
+                let eligible_rules: Vec<bool> = req
+                    .reflex_rules
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rule)| {
+                        if rule.max_triggers > 0 && reflex_fire_counts[idx] >= rule.max_triggers {
+                            return false;
+                        }
+                        if rule.cooldown_ms > 0 {
+                            if let Some(prev_at) = reflex_last_fired[idx] {
+                                if prev_at.elapsed() < Duration::from_millis(rule.cooldown_ms) {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+
+                match decide_watch_frame(
+                    &fresh,
+                    &fresh_low,
+                    &req.reflex_rules,
+                    &reflex_compiled,
+                    &eligible_rules,
+                    &wake_needles,
+                ) {
+                    WatchFrameDecision::StopReflex { rule_idx, line } => {
+                        let rule = &req.reflex_rules[rule_idx];
+                        let reflex_actions = self.execute_actions(&rule.actions);
+                        reflex_fire_counts[rule_idx] += 1;
+                        reflex_last_fired[rule_idx] = Some(Instant::now());
+                        reflex_history.push(ReflexTriggerEvent {
+                            rule_name: rule.name.clone(),
+                            matched_line: line,
+                            at_ms: elapsed_us(total_start) / 1000,
+                            stopped: true,
+                            actions: reflex_actions.clone(),
+                        });
+                        return Ok(WatchResult {
+                            matched: true,
+                            idle_timed_out: false,
+                            matched_pattern: None,
+                            reflex_triggered: Some(rule.name.clone()),
+                            initial_actions,
+                            reflex_actions,
+                            reflex_history,
+                            elapsed_us: elapsed_us(total_start),
+                            actions_us,
+                            total_cap_us: 0,
+                            total_ocr_us: total_uia_us,
+                            ocr_runs: uia_reads,
+                            frames_polled,
+                            accumulated_diff_lines,
+                            last_ocr_fast_path: fast_path,
+                        });
+                    }
+                    WatchFrameDecision::Wake { pattern } => {
+                        if !post_match.is_zero() {
+                            precise_sleep(post_match);
+                            if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
+                                total_uia_us += us;
+                                if h != last_hash {
+                                    node_name = resolved_name;
+                                    uia_reads += 1;
+                                    let cur_lines = split_uia_value_lines(&raw_val);
+                                    let diff =
+                                        extract_exact_text_diff_lines(&cur_known_lines, &cur_lines);
+                                    if !diff.is_empty() {
+                                        cur_known_lines = cur_lines;
+                                        self.last_uia_value_lines.lock().insert(
+                                            (target_hwnd, node_name.clone()),
+                                            cur_known_lines.clone(),
+                                        );
+                                        accumulated_diff_lines.extend(diff);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(WatchResult {
+                            matched: true,
+                            idle_timed_out: false,
+                            matched_pattern: Some(pattern),
+                            reflex_triggered: None,
+                            initial_actions,
+                            reflex_actions: Vec::new(),
+                            reflex_history,
+                            elapsed_us: elapsed_us(total_start),
+                            actions_us,
+                            total_cap_us: 0,
+                            total_ocr_us: total_uia_us,
+                            ocr_runs: uia_reads,
+                            frames_polled,
+                            accumulated_diff_lines,
+                            last_ocr_fast_path: fast_path,
+                        });
+                    }
+                    WatchFrameDecision::ContinueReflexes(hits) => {
+                        for (rule_idx, line) in hits {
+                            let rule = &req.reflex_rules[rule_idx];
+                            let reflex_actions = self.execute_actions(&rule.actions);
+                            reflex_fire_counts[rule_idx] += 1;
+                            reflex_last_fired[rule_idx] = Some(Instant::now());
+                            last_new_line_at = Instant::now();
+                            reflex_history.push(ReflexTriggerEvent {
+                                rule_name: rule.name.clone(),
+                                matched_line: line,
+                                at_ms: elapsed_us(total_start) / 1000,
+                                stopped: false,
+                                actions: reflex_actions,
+                            });
+                        }
+                    }
+                    WatchFrameDecision::None => {}
+                }
+            }
+
+            if let Some(idle_dur) = idle_wake_dur {
+                if watch_start.elapsed() >= min_wait && last_new_line_at.elapsed() >= idle_dur {
+                    return Ok(WatchResult {
+                        matched: false,
+                        idle_timed_out: true,
+                        matched_pattern: None,
+                        reflex_triggered: None,
+                        initial_actions,
+                        reflex_actions: Vec::new(),
+                        reflex_history,
+                        elapsed_us: elapsed_us(total_start),
+                        actions_us,
+                        total_cap_us: 0,
+                        total_ocr_us: total_uia_us,
+                        ocr_runs: uia_reads,
+                        frames_polled,
+                        accumulated_diff_lines,
+                        last_ocr_fast_path: fast_path,
+                    });
+                }
+            }
+
+            let rem_deadline = deadline.saturating_duration_since(Instant::now());
+            if rem_deadline.is_zero() {
+                break;
+            }
+            let poll_dur = Duration::from_millis(poll_ms);
+            let spent = poll_t0.elapsed();
+            if spent < poll_dur {
+                precise_sleep((poll_dur - spent).min(rem_deadline));
+            }
+        }
+
+        Ok(WatchResult {
+            matched: false,
+            idle_timed_out: false,
+            matched_pattern: None,
+            reflex_triggered: None,
+            initial_actions,
+            reflex_actions: Vec::new(),
+            reflex_history,
+            elapsed_us: elapsed_us(total_start),
+            actions_us,
+            total_cap_us: 0,
+            total_ocr_us: total_uia_us,
+            ocr_runs: uia_reads,
+            frames_polled,
+            accumulated_diff_lines,
+            last_ocr_fast_path: fast_path,
+        })
+    }
+
+    /// Zero-pixel settlement polling a UIA `ValuePattern` node directly (~0.1-0.2ms per read).
+    /// Works even when the target window is occluded or minimized (`IsIconic=true`).
+    fn wait_until_settled_uia_value(
+        &self,
+        target_hwnd: u64,
+        src: &str,
+        pre_hash: u64,
+        opts: &SettleOptions,
+    ) -> (bool, bool, Option<u64>, u64) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let t0 = Instant::now();
+        if !opts.enabled {
+            return (true, false, None, 0);
+        }
+
+        let is_ref = src.starts_with("@e");
+        let read_hash = || -> Option<u64> {
+            let val = if is_ref {
+                self.uia
+                    .read_value(Some(src.to_string()), target_hwnd, None, 250)
+                    .ok()?
+            } else {
+                self.uia
+                    .read_value(None, target_hwnd, Some(src.to_string()), 250)
+                    .ok()?
+            };
+            let mut hasher = DefaultHasher::new();
+            val.value.hash(&mut hasher);
+            Some(hasher.finish())
+        };
+
+        let first_wait = Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 3000));
+        let quiet_ms = Duration::from_millis(opts.quiet_ms.clamp(20, 1000));
+        let min_settle = Duration::from_millis(opts.min_settle_ms.min(2000));
+        let max_wait = Duration::from_millis(opts.max_wait_ms.clamp(100, 10_000));
+        let poll_interval = Duration::from_millis(12);
+
+        let mut last_hash = pre_hash;
+        let mut observed_change = false;
+        let mut first_change_us: Option<u64> = None;
+        let mut last_change_at = t0;
+
+        loop {
+            let elapsed = t0.elapsed();
+            if elapsed >= max_wait {
+                return (false, observed_change, first_change_us, elapsed_us(t0));
+            }
+            if let Some(h) = read_hash() {
+                if h != last_hash {
+                    last_hash = h;
+                    if !observed_change {
+                        observed_change = true;
+                        first_change_us = Some(elapsed_us(t0));
+                    }
+                    last_change_at = Instant::now();
+                }
+            }
+            if observed_change {
+                if elapsed >= min_settle && last_change_at.elapsed() >= quiet_ms {
+                    return (true, true, first_change_us, elapsed_us(t0));
+                }
+            } else if elapsed >= first_wait {
+                return (true, false, None, elapsed_us(t0));
+            }
+            precise_sleep(poll_interval);
+        }
+    }
+
     /// Flagship compound primitive:
     /// Act (1..N actions) -> Event-Driven Smart Settlement (ROI-scoped DXGI, Occluded PrintWindow,
     /// or Prompt-Sentinel Early Exit) -> Parallel Deep Observe (reusing settled frame/OCR!) ->
@@ -3242,7 +3691,43 @@ impl CubitEngine {
                         .unwrap_or(false)))
             && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
 
-        let pre_hash = if use_occluded_settle {
+        let uia_value_settle_src: Option<String> = if req.settle.enabled
+            && !req.observe.uia_read_values.is_empty()
+            && !req.observe.include_image
+            && !req.observe.include_ocr
+            && req.settle.stop_on_ocr_contains.is_empty()
+            && target_hwnd != 0
+        {
+            req.observe
+                .uia_read_values
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+
+        let pre_hash = if let Some(ref src) = uia_value_settle_src {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let is_ref = src.starts_with("@e");
+            let val = if is_ref {
+                self.uia
+                    .read_value(Some(src.clone()), target_hwnd, None, 250)
+                    .ok()
+            } else {
+                self.uia
+                    .read_value(None, target_hwnd, Some(src.clone()), 250)
+                    .ok()
+            };
+            val.map(|v| {
+                let mut hasher = DefaultHasher::new();
+                v.value.hash(&mut hasher);
+                hasher.finish()
+            })
+            .unwrap_or(0)
+        } else if use_occluded_settle {
             window_rect
                 .and_then(|r| {
                     self.capture
@@ -3267,7 +3752,11 @@ impl CubitEngine {
 
         let extract_only_roi = !req.observe.include_image && eff_crop.is_some();
         let (settled, observed_change, first_change_us, settle_us, prefetched_frame, prefetched_ocr) =
-            if req.settle.enabled && !req.settle.stop_on_ocr_contains.is_empty() {
+            if let Some(ref src) = uia_value_settle_src {
+                let (s, o, f, su) =
+                    self.wait_until_settled_uia_value(target_hwnd, src, pre_hash, &req.settle);
+                (s, o, f, su, None, None)
+            } else if req.settle.enabled && !req.settle.stop_on_ocr_contains.is_empty() {
                 if let Some(wr) = window_rect {
                     self.wait_until_settled_sentinel(
                         target_hwnd,
@@ -4541,9 +5030,97 @@ fn merge_notes(a: Option<String>, b: Option<String>) -> Option<String> {
     }
 }
 
+fn split_uia_value_lines(raw: &str) -> Vec<String> {
+    raw.split('\n')
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Exact rolling-buffer line diff for deterministic text sources (such as UIA `ValuePattern`),
+/// where there is zero OCR glyph jitter.
+///
+/// Handles:
+/// 1. Pure append and rolling-window scroll-off via longest exact suffix-to-prefix overlap.
+/// 2. In-place extension of the previous final line (for example, a console/terminal prompt
+///    line receiving a response on the same line without a preceding newline).
+/// 3. Repeated identical lines (never dropped by set subtraction).
+fn extract_exact_text_diff_lines(prev: &[String], cur: &[String]) -> Vec<String> {
+    if cur.is_empty() {
+        return Vec::new();
+    }
+    if prev.is_empty() {
+        return cur.to_vec();
+    }
+    if prev == cur {
+        return Vec::new();
+    }
+
+    let max_overlap = prev.len().min(cur.len());
+    for overlap in (1..=max_overlap).rev() {
+        let prev_start = prev.len() - overlap;
+        if prev[prev_start..] == cur[..overlap] {
+            return cur[overlap..].to_vec();
+        }
+        // Check if `prev`'s final line was extended in place (e.g. prompt + appended output).
+        let prev_last = &prev[prev.len() - 1];
+        let cur_cand = &cur[overlap - 1];
+        if (overlap >= 2 || prev.len() == 1 || prev_last.len() >= 8)
+            && prev[prev_start..prev.len() - 1] == cur[..overlap - 1]
+            && cur_cand.len() > prev_last.len()
+            && cur_cand.starts_with(prev_last.as_str())
+        {
+            return cur[overlap - 1..].to_vec();
+        }
+    }
+
+    cur.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_text_diff_handles_append_scroll_duplicates_and_inplace_prompt_extension() {
+        let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| (*x).to_string()).collect() };
+
+        // 1. Unchanged buffer
+        let base = s(&["line 1", "line 2", "prompt>"]);
+        assert!(extract_exact_text_diff_lines(&base, &base).is_empty());
+
+        // 2. Pure append including repeated identical lines
+        let next = s(&["line 1", "line 2", "prompt>", "alert!", "alert!", "prompt>"]);
+        assert_eq!(
+            extract_exact_text_diff_lines(&base, &next),
+            s(&["alert!", "alert!", "prompt>"])
+        );
+
+        // 3. Rolling buffer scroll-off
+        let rolled = s(&["line 2", "prompt>", "alert!", "line 4"]);
+        assert_eq!(
+            extract_exact_text_diff_lines(&base, &rolled),
+            s(&["alert!", "line 4"])
+        );
+
+        // 4. In-place extension of the previous final prompt line (the exact bug fuzzy OCR diff had)
+        let prompt_ext = s(&[
+            "line 2",
+            "prompt> Shopkeeper tells you 'I have no need of that.'",
+            "prompt>",
+        ]);
+        assert_eq!(
+            extract_exact_text_diff_lines(&base, &prompt_ext),
+            s(&[
+                "prompt> Shopkeeper tells you 'I have no need of that.'",
+                "prompt>",
+            ])
+        );
+
+        // 5. Complete buffer replacement / overflow beyond window capacity
+        let wiped = s(&["fresh 1", "fresh 2"]);
+        assert_eq!(extract_exact_text_diff_lines(&base, &wiped), wiped);
+    }
 
     #[test]
     fn identifies_lazy_composited_island_window_classes() {
