@@ -1056,6 +1056,120 @@ impl CubitEngine {
         }
     }
 
+    /// ROI pixel-hash verified DXGI settlement:
+    /// Eliminates SwapChain full-window present false churn (e.g. 1Hz status clocks or blinking
+    /// carets outside `roi` causing DWM dirty rects to overlap `roi`) by verifying DXGI change
+    /// notifications against a fast in-memory hash of `roi` (~1-2ms). Also returns the latest
+    /// settled ROI frame so `observe_inner` can reuse it with zero extra capture!
+    fn wait_until_settled_dxgi_roi(
+        &self,
+        roi: Rect,
+        target_pid: Option<u32>,
+        pre_event_seq: u64,
+        pre_roi_hash: u64,
+        ignore_nonvisual_events: bool,
+        opts: &SettleOptions,
+    ) -> (bool, bool, Option<u64>, u64, Option<(RawFrame, u64)>) {
+        if !opts.enabled {
+            return (true, false, None, 0, None);
+        }
+        let start = Instant::now();
+        let first_change_deadline =
+            start + Duration::from_millis(opts.first_change_timeout_ms.clamp(10, 5000));
+        let hard_deadline = start + Duration::from_millis(opts.max_wait_ms.clamp(20, 10_000));
+        let quiet_dur = Duration::from_millis(opts.quiet_ms.clamp(5, 1000));
+
+        let mut observed_change = false;
+        let mut first_change_us: Option<u64> = None;
+        let mut last_activity = start;
+        let mut last_ev_seq = pre_event_seq;
+        let mut last_roi_hash = pre_roi_hash;
+        let mut latest_frame: Option<(RawFrame, u64)> = None;
+
+        loop {
+            let now = Instant::now();
+            if now >= hard_deadline {
+                return (
+                    false,
+                    observed_change,
+                    first_change_us,
+                    elapsed_us(start),
+                    latest_frame,
+                );
+            }
+            if !observed_change && now >= first_change_deadline {
+                return (true, false, None, elapsed_us(start), latest_frame);
+            }
+            if observed_change && now.duration_since(last_activity) >= quiet_dur {
+                return (
+                    true,
+                    true,
+                    first_change_us,
+                    elapsed_us(start),
+                    latest_frame,
+                );
+            }
+
+            let rem_ms = if observed_change {
+                quiet_dur
+                    .saturating_sub(now.duration_since(last_activity))
+                    .min(hard_deadline.saturating_duration_since(now))
+                    .as_millis()
+                    .clamp(1, 12) as u32
+            } else {
+                first_change_deadline
+                    .saturating_duration_since(now)
+                    .min(hard_deadline.saturating_duration_since(now))
+                    .as_millis()
+                    .clamp(1, 12) as u32
+            };
+
+            let poll_t0 = Instant::now();
+            let poll = self.capture.poll_change(Some(roi), rem_ms);
+            let (event_fired, cur_ev_seq) =
+                self.events.has_event_since_for_pid(last_ev_seq, target_pid);
+            last_ev_seq = cur_ev_seq;
+
+            let mut real_activity = false;
+            if poll.changed {
+                let t_cap = Instant::now();
+                if let Ok(frame) = self.capture.capture_rect(roi) {
+                    let cap_us = elapsed_us(t_cap);
+                    let h = fast_frame_hash(&frame.bgra);
+                    if last_roi_hash == 0 || h != last_roi_hash {
+                        last_roi_hash = h;
+                        latest_frame = Some((frame, cap_us));
+                        real_activity = true;
+                    }
+                } else {
+                    real_activity = true;
+                }
+            }
+            if !real_activity && event_fired && !ignore_nonvisual_events {
+                real_activity = true;
+            }
+
+            if real_activity {
+                if !observed_change {
+                    observed_change = true;
+                    first_change_us = Some(elapsed_us(start));
+                }
+                last_activity = Instant::now();
+            } else {
+                // Prevent busy-spin when outside-ROI desktop frames or SwapChain full-window
+                // presents with identical ROI pixels cause `poll_change` to return immediately.
+                let min_pace = Duration::from_millis(rem_ms.min(8) as u64);
+                let spent = poll_t0.elapsed();
+                if spent < min_pace {
+                    let rem_hard = hard_deadline.saturating_duration_since(Instant::now());
+                    if !rem_hard.is_zero() {
+                        precise_sleep((min_pace - spent).min(rem_hard));
+                    }
+                }
+            }
+        }
+    }
+
     /// Evaluates a local high-frequency wait predicate in Rust (zero LLM round-trips).
     pub fn wait_for(&self, cond: &WaitCondition) -> Result<WaitResult> {
         let start = Instant::now();
@@ -2428,6 +2542,7 @@ impl CubitEngine {
                 );
             }
 
+            let poll_t0 = Instant::now();
             let mut changed_now = false;
             if use_occluded {
                 let t0 = Instant::now();
@@ -2508,6 +2623,15 @@ impl CubitEngine {
             if use_occluded {
                 let cap_ms = (last_cap_us / 1000).clamp(14, 28);
                 precise_sleep(Duration::from_millis(cap_ms));
+            } else if pending_ocr_eval && start.elapsed() < min_settle {
+                let rem_min = min_settle.saturating_sub(start.elapsed());
+                precise_sleep(rem_min.min(Duration::from_millis(10)));
+            } else if !changed_now {
+                let pace = Duration::from_millis(8);
+                let spent = poll_t0.elapsed();
+                if spent < pace {
+                    precise_sleep(pace - spent);
+                }
             }
         }
     }
@@ -2647,6 +2771,10 @@ impl CubitEngine {
         let mut skip_next_coalesce = pending_eval;
         let mut last_dxgi_roi_hash: u64 = 0;
         let mut cur_occluded = use_occluded;
+        let idle_wake_dur = req
+            .idle_wake_ms
+            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+        let mut last_new_line_at = watch_start;
 
         let mut run_ocr_diff = |occluded: bool, dxgi_hash: &mut u64| -> Vec<String> {
             let t_cap = Instant::now();
@@ -2693,6 +2821,7 @@ impl CubitEngine {
 
         while Instant::now() < deadline {
             frames_polled += 1;
+            let poll_t0 = Instant::now();
 
             // Dynamically re-check 5-point ROI Z-order occlusion (~8us via WindowFromPoint) so if
             // another window covers ANY corner or edge of the target ROI mid-watch, we seamlessly
@@ -2767,6 +2896,7 @@ impl CubitEngine {
 
                 let fresh = run_ocr_diff(cur_occluded, &mut last_dxgi_roi_hash);
                 if !fresh.is_empty() {
+                    last_new_line_at = Instant::now();
                     let fresh_low: Vec<String> =
                         fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
 
@@ -2781,6 +2911,7 @@ impl CubitEngine {
                             if rule.stop_after {
                                 return Ok(WatchResult {
                                     matched: true,
+                                    idle_timed_out: false,
                                     matched_pattern: None,
                                     reflex_triggered: Some(rule.name.clone()),
                                     initial_actions,
@@ -2830,6 +2961,7 @@ impl CubitEngine {
                             }
                             return Ok(WatchResult {
                                 matched: true,
+                                idle_timed_out: false,
                                 matched_pattern: Some(orig_pat.clone()),
                                 reflex_triggered: None,
                                 initial_actions,
@@ -2848,13 +2980,55 @@ impl CubitEngine {
                 }
             }
 
+            // Inactivity guard: if `idle_wake_ms` elapses with zero new OCR lines after
+            // `min_wait_ms`, exit early so callers don't stall until `max_wait_ms`.
+            if let Some(idle_dur) = idle_wake_dur {
+                if !pending_eval
+                    && watch_start.elapsed() >= min_wait
+                    && last_new_line_at.elapsed() >= idle_dur
+                {
+                    return Ok(WatchResult {
+                        matched: false,
+                        idle_timed_out: true,
+                        matched_pattern: None,
+                        reflex_triggered: None,
+                        initial_actions,
+                        reflex_actions: Vec::new(),
+                        elapsed_us: elapsed_us(total_start),
+                        actions_us,
+                        total_cap_us,
+                        total_ocr_us,
+                        ocr_runs,
+                        frames_polled,
+                        accumulated_diff_lines,
+                        last_ocr_fast_path,
+                    });
+                }
+            }
+
+            let rem_deadline = deadline.saturating_duration_since(Instant::now());
+            if rem_deadline.is_zero() {
+                break;
+            }
+            let poll_dur = Duration::from_millis(poll_ms as u64);
             if cur_occluded {
-                precise_sleep(Duration::from_millis(poll_ms as u64));
+                precise_sleep(poll_dur.min(rem_deadline));
+            } else if pending_eval && !skip_next_coalesce && watch_start.elapsed() < min_wait {
+                // Sleep through `min_wait` cleanly instead of busy-spinning on pending_eval.
+                let wait_min = min_wait.saturating_sub(watch_start.elapsed());
+                precise_sleep(wait_min.min(poll_dur).min(rem_deadline));
+            } else if !pending_eval && !changed {
+                // Pace fast returns from `poll_change` caused by desktop frames outside `roi_screen`.
+                let spent = poll_t0.elapsed();
+                if spent < poll_dur {
+                    precise_sleep((poll_dur - spent).min(rem_deadline));
+                }
             }
         }
 
         Ok(WatchResult {
             matched: false,
+            idle_timed_out: false,
             matched_pattern: None,
             reflex_triggered: None,
             initial_actions,
@@ -2931,7 +3105,14 @@ impl CubitEngine {
                 .unwrap_or(0)
         } else {
             let _ = self.capture.poll_change(settle_region, 0);
-            self.capture.last_frame_hash()
+            if req.settle.enabled && req.settle.stop_on_ocr_contains.is_empty() {
+                settle_region
+                    .and_then(|r| self.capture.capture_rect(r).ok())
+                    .map(|f| fast_frame_hash(&f.bgra))
+                    .unwrap_or_else(|| self.capture.last_frame_hash())
+            } else {
+                self.capture.last_frame_hash()
+            }
         };
 
         let t_act = Instant::now();
@@ -2981,6 +3162,16 @@ impl CubitEngine {
                     );
                     (s, o, f, su, None, None)
                 }
+            } else if let Some(roi) = settle_region {
+                let (s, o, f, su, pf) = self.wait_until_settled_dxgi_roi(
+                    roi,
+                    target_pid,
+                    pre_event_seq,
+                    pre_hash,
+                    !req.observe.include_uia,
+                    &req.settle,
+                );
+                (s, o, f, su, if extract_only_roi { pf } else { None }, None)
             } else {
                 let (s, o, f, su) = self.wait_until_settled_for_pid(
                     settle_region,

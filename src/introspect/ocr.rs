@@ -947,14 +947,21 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
                     let d_row = dst_ptr.add(plane.StartIndex as usize + row * dst_stride);
                     for x in 0..w {
                         let off = x * 4;
-                        let db = (s_row[off] as i16 - bg_b).abs();
-                        let dg = (s_row[off + 1] as i16 - bg_g).abs();
-                        let dr = (s_row[off + 2] as i16 - bg_r).abs();
+                        let db = (s_row[off] as i16 - bg_b).abs() as i32;
+                        let dg = (s_row[off + 1] as i16 - bg_g).abs() as i32;
+                        let dr = (s_row[off + 2] as i16 - bg_r).abs() as i32;
                         let delta = db.max(dg).max(dr);
-                        let ink = if delta <= 8 {
+                        // ClearType-halo-free linear ramp [42..145]: discards subpixel RGB fringes
+                        // that otherwise bloat thin monospace stems while keeping single-channel
+                        // colored text (red/green/blue/amber) at full solid contrast.
+                        const HALO_LO: i32 = 42;
+                        const INK_HI: i32 = 145;
+                        let ink = if delta <= HALO_LO {
                             0u8
+                        } else if delta >= INK_HI {
+                            255u8
                         } else {
-                            (((delta as i32) * 135) / 100).min(255) as u8
+                            (((delta - HALO_LO) * 255) / (INK_HI - HALO_LO)) as u8
                         };
                         let v = 255u8 - ink;
                         *d_row.add(off) = v;
@@ -1174,6 +1181,10 @@ pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, 
     }
 
     // 2. Scroll-aligned suffix-prefix overlap on the dynamic body after `prefix_match`.
+    // First try exact 0-trim boundary alignment; if that misses (e.g. an in-place appended prompt
+    // line at the bottom of `prev` or a partially clipped top line in `cur`), try small boundary
+    // trims so scrolled-off older lines at the top of `prev` never cancel newly repeated lines at
+    // the bottom of `cur` in the unordered fallback.
     let p_rem = &prev_n[prefix_match..];
     let c_rem = &cur_n[prefix_match..];
     let max_k = p_rem.len().min(c_rem.len());
@@ -1193,6 +1204,48 @@ pub fn extract_ocr_diff_lines(prev: &[String], cur: &[String]) -> (Vec<String>, 
     if best_overlap > 0 {
         let kept = prefix_match + best_overlap;
         return (cur[kept..].to_vec(), kept);
+    }
+
+    // Boundary-trimmed scroll alignment (handles mutated/appended last line in `prev` or clipped
+    // first line in `cur` during scrolling).
+    let mut best_trimmed: Option<(usize, usize)> = None; // (matched_len, cur_cut_idx)
+    for p_trim in 0..=2usize.min(p_rem.len()) {
+        for c_trim in 0..=2usize.min(c_rem.len()) {
+            if p_trim == 0 && c_trim == 0 {
+                continue;
+            }
+            let p_sub = &p_rem[..p_rem.len() - p_trim];
+            let c_sub = &c_rem[c_trim..];
+            let lim = p_sub.len().min(c_sub.len());
+            if lim < 2 {
+                continue;
+            }
+            for k in (2..=lim).rev() {
+                if let Some((best_k, _)) = best_trimmed {
+                    if k <= best_k {
+                        break;
+                    }
+                }
+                let threshold = if k == 2 { 88 } else { 78 };
+                let matches = p_sub[p_sub.len() - k..]
+                    .iter()
+                    .zip(c_sub[..k].iter())
+                    .filter(|(a, b)| ocr_lines_similar(a, b, threshold))
+                    .count();
+                let ok = if k == 2 {
+                    matches == 2
+                } else {
+                    matches * 10 >= k * 8
+                };
+                if ok {
+                    best_trimmed = Some((k, prefix_match + c_trim + k));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((matched_k, cut)) = best_trimmed {
+        return (cur[cut..].to_vec(), prefix_match + matched_k);
     }
 
     // Single-line boundary overlap after a large scroll jump.
@@ -1614,5 +1667,39 @@ mod tests {
     fn sanitizes_control_and_bidi_spoofing_chars_from_ocr_text() {
         let raw = "Hello\u{202E}dlroW\x07\x1B[31m\u{200B}\u{FEFF}\tOK\nLine2";
         assert_eq!(sanitize_ocr_text(raw), "HellodlroW[31m\tOK\nLine2");
+    }
+
+    #[test]
+    fn extract_diff_preserves_repeated_bottom_line_when_prompt_mutates_in_place() {
+        // Simulates a scrolling terminal where an earlier identical status/completion line scrolled
+        // off the top AND the previous bottom prompt line was appended to in-place on the same row.
+        let prev = vec![
+            "Task worker finished successfully!".to_string(),
+            "Summary: 0 warnings, 0 errors.".to_string(),
+            "Compiling module alpha...".to_string(),
+            "Compiling module beta...".to_string(),
+            "Linking target binary...".to_string(),
+            "Ready>".to_string(),
+        ];
+        let cur = vec![
+            "Compiling module alpha...".to_string(),
+            "Compiling module beta...".to_string(),
+            "Linking target binary...".to_string(),
+            "Ready> run-next".to_string(),
+            "Step 2 completed.".to_string(),
+            "Task worker finished successfully!".to_string(),
+            "Ready>".to_string(),
+        ];
+        let (fresh, overlap) = extract_ocr_diff_lines(&prev, &cur);
+        assert!(overlap >= 3, "expected boundary-trimmed scroll overlap >= 3, got {overlap}");
+        assert_eq!(
+            fresh,
+            vec![
+                "Ready> run-next",
+                "Step 2 completed.",
+                "Task worker finished successfully!",
+                "Ready>",
+            ]
+        );
     }
 }

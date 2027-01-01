@@ -413,3 +413,44 @@ fn locked_guardrails_block_rpc_mutation_desktop_observe_and_window_leakage() {
         "list_windows must not leak unauthorized desktop windows"
     );
 }
+
+#[test]
+fn watch_idle_wake_exits_early_and_avoids_busy_spin() {
+    let win = TestTargetWindow::spawn().expect("spawn test target window");
+    let engine = CubitEngine::new();
+    engine.set_guardrails(GuardrailsConfig {
+        require_authorization: true,
+        authorized_hwnds: vec![win.hwnd],
+        ..Default::default()
+    });
+
+    // Request a long max_wait_ms (5000ms) with a short idle_wake_ms (250ms) and min_wait_ms (150ms).
+    // Even if DXGI returns early on unrelated desktop updates, watch must pace polls cleanly
+    // (<< 100 polls instead of 20,000+ busy-spin polls) and exit early with idle_timed_out = true.
+    let res = engine
+        .watch(&cubit::types::WatchRequest {
+            target: ObserveTarget::WindowHwnd { hwnd: win.hwnd },
+            wake_on_contains: vec!["NEVER_APPEARING_SENTINEL_999".into()],
+            max_wait_ms: 5000,
+            poll_interval_ms: 25,
+            min_wait_ms: 150,
+            idle_wake_ms: Some(250),
+            ..Default::default()
+        })
+        .expect("watch idle_wake");
+
+    assert!(!res.matched, "should not match nonexistent sentinel");
+    assert!(res.idle_timed_out, "should trigger idle_timed_out early");
+    assert!(
+        res.elapsed_us < 2_000_000,
+        "watch with idle_wake_ms=250 should exit well before max_wait_ms=5000, took {}us",
+        res.elapsed_us
+    );
+    assert!(
+        res.frames_polled < 120,
+        "watch loop must not busy-spin (got {} polls)",
+        res.frames_polled
+    );
+
+    win.close();
+}
