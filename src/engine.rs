@@ -421,7 +421,7 @@ impl CubitEngine {
     /// fast BGRA->JPEG/PNG encoding, native OCR (with reading-order stitching, ROI crop, and
     /// incremental diff), auto-occluded PrintWindow fallback, and anti-stall diagnostics.
     pub fn observe(&self, opts: &ObserveOptions) -> Result<ObserveResult> {
-        self.observe_inner(opts, None, false, None)
+        self.observe_inner(opts, None, false, None, None)
     }
 
     /// Checks 5 inset points (center + 4 corners) of `roi` (~8us total) so partial overlap along
@@ -458,6 +458,7 @@ impl CubitEngine {
         prefetched_frame: Option<(RawFrame, u64)>,
         prefetched_is_ocr_crop: bool,
         prefetched_ocr: Option<(OcrResult, u64)>,
+        mut prefetched_uia_value: Option<(String, UiaNodeValue)>,
     ) -> Result<ObserveResult> {
         let total_start = Instant::now();
         let mut timing = TimingBreakdown::default();
@@ -503,10 +504,12 @@ impl CubitEngine {
             && !active_window.as_ref().map(|w| w.is_minimized).unwrap_or(false);
 
         // Run Screen Capture and Cached UIA Traversal IN PARALLEL so total latency = max(capture, uia)!
+        // Skip SendMessageTimeoutW responsiveness check when neither pixel capture nor full UIA tree is requested.
         let target_responsive = target_hwnd == 0
+            || (!need_pixels && !want_uia)
             || (!diagnostics.target_window_hung
                 && crate::introspect::windows::is_window_responsive(target_hwnd, 25));
-        if target_hwnd != 0 && !target_responsive {
+        if target_hwnd != 0 && (need_pixels || want_uia) && !target_responsive {
             diagnostics.target_window_hung = true;
             diagnostics.warnings.push(format!(
                 "Target window 0x{:X} UI message pump is BLOCKED/UNRESPONSIVE (inspected via non-blocking kernel/DWM path)",
@@ -540,7 +543,8 @@ impl CubitEngine {
         } else {
             capture_rect
         };
-        let use_occluded_capture = target_hwnd != 0
+        let use_occluded_capture = need_pixels
+            && target_hwnd != 0
             && target_responsive
             && (opts.capture_occluded_window
                 || (explicit_window_target && Self::is_window_roi_occluded(target_hwnd, check_roi)));
@@ -966,7 +970,13 @@ impl CubitEngine {
             if q.is_empty() {
                 continue;
             }
-            let res = if q.starts_with("@e") {
+            let res = if prefetched_uia_value
+                .as_ref()
+                .map(|(pq, _)| pq == q)
+                .unwrap_or(false)
+            {
+                Ok(prefetched_uia_value.take().unwrap().1)
+            } else if q.starts_with("@e") {
                 match self.resolve_ref_hwnd(q) {
                     Ok(rh) => {
                         if let Err(e) = self.enforce_observe_authorized(&opts.target, rh, "read_uia_value") {
@@ -981,11 +991,17 @@ impl CubitEngine {
                 self.uia.read_value(None, target_hwnd, Some(q.to_string()), 400)
             };
             match res {
-                Ok(v) => {
-                    self.last_uia_value_lines.lock().insert(
-                        (target_hwnd, v.name.clone()),
-                        split_uia_value_lines(&v.value),
-                    );
+                Ok(mut v) => {
+                    let cur_lines = split_uia_value_lines(&v.value);
+                    let prev_lines = self
+                        .last_uia_value_lines
+                        .lock()
+                        .insert((target_hwnd, v.name.clone()), cur_lines.clone());
+                    if opts.uia_read_value_diff {
+                        if let Some(prev) = prev_lines {
+                            v.value = extract_exact_text_diff_lines(&prev, &cur_lines).join("\n");
+                        }
+                    }
                     uia_values.push(v);
                 }
                 Err(e) => diagnostics.warnings.push(format!("uia_read_value({q}): {e}")),
@@ -3277,6 +3293,14 @@ impl CubitEngine {
         let mut cur_known_lines: Vec<String> = Vec::new();
         let mut had_prior_baseline = false;
 
+        let mut accumulated_diff_lines: Vec<String> = Vec::new();
+        let wake_needles: Vec<(String, String)> = req
+            .wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+
         if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
             total_uia_us += us;
             uia_reads += 1;
@@ -3294,9 +3318,50 @@ impl CubitEngine {
                     }
                 }
             }
-            if cur_known_lines.is_empty() {
+            let pre_lines = split_uia_value_lines(&raw_val);
+            if had_prior_baseline {
+                // Separate inter-turn backlog from post-action fresh output:
+                // - Always surface backlog lines in `accumulated_diff_lines`.
+                // - When `initial_actions` is empty, wake immediately if backlog matches a wake pattern.
+                // - Never fire `reflex_rules` on stale pre-action backlog!
+                let backlog = extract_exact_text_diff_lines(&cur_known_lines, &pre_lines);
                 last_hash = h;
-                cur_known_lines = split_uia_value_lines(&raw_val);
+                cur_known_lines = pre_lines;
+                self.last_uia_value_lines
+                    .lock()
+                    .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
+                if !backlog.is_empty() {
+                    accumulated_diff_lines.extend(backlog.iter().cloned());
+                    if req.initial_actions.is_empty() {
+                        for line in &backlog {
+                            let low = line.to_ascii_lowercase();
+                            for (orig, needle) in &wake_needles {
+                                if low.contains(needle.as_str()) {
+                                    return Ok(WatchResult {
+                                        matched: true,
+                                        idle_timed_out: false,
+                                        matched_pattern: Some(orig.clone()),
+                                        reflex_triggered: None,
+                                        initial_actions: Vec::new(),
+                                        reflex_actions: Vec::new(),
+                                        reflex_history: Vec::new(),
+                                        elapsed_us: elapsed_us(total_start),
+                                        actions_us: 0,
+                                        total_cap_us: 0,
+                                        total_ocr_us: total_uia_us,
+                                        ocr_runs: uia_reads,
+                                        frames_polled: 1,
+                                        accumulated_diff_lines,
+                                        last_ocr_fast_path: Some("uia_value_event".to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                last_hash = h;
+                cur_known_lines = pre_lines;
                 self.last_uia_value_lines
                     .lock()
                     .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
@@ -3310,7 +3375,6 @@ impl CubitEngine {
             {
                 if !prev.is_empty() {
                     cur_known_lines = prev;
-                    had_prior_baseline = true;
                 }
             }
         }
@@ -3342,12 +3406,6 @@ impl CubitEngine {
         let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
         let post_match = Duration::from_millis(req.post_match_ms.min(500));
 
-        let wake_needles: Vec<(String, String)> = req
-            .wake_on_contains
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.clone(), s.to_ascii_lowercase()))
-            .collect();
         let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
             .reflex_rules
             .iter()
@@ -3369,9 +3427,7 @@ impl CubitEngine {
             })
             .collect();
 
-        let mut accumulated_diff_lines: Vec<String> = Vec::new();
-        let mut pending_eval =
-            !req.reset_baseline && had_prior_baseline && req.initial_actions.is_empty();
+        let mut pending_eval = false;
         let idle_wake_dur = req
             .idle_wake_ms
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
@@ -3379,6 +3435,7 @@ impl CubitEngine {
         let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
         let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
         let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
+        let mut saw_event = false;
         let fast_path = Some(
             if value_sub.is_some() {
                 "uia_value_event"
@@ -3459,6 +3516,27 @@ impl CubitEngine {
                             stopped: true,
                             actions: reflex_actions.clone(),
                         });
+                        if !post_match.is_zero() {
+                            precise_sleep(post_match);
+                            if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
+                                total_uia_us += us;
+                                if h != last_hash {
+                                    node_name = resolved_name;
+                                    uia_reads += 1;
+                                    let cur_lines = split_uia_value_lines(&raw_val);
+                                    let diff =
+                                        extract_exact_text_diff_lines(&cur_known_lines, &cur_lines);
+                                    if !diff.is_empty() {
+                                        cur_known_lines = cur_lines;
+                                        self.last_uia_value_lines.lock().insert(
+                                            (target_hwnd, node_name.clone()),
+                                            cur_known_lines.clone(),
+                                        );
+                                        accumulated_diff_lines.extend(diff);
+                                    }
+                                }
+                            }
+                        }
                         return Ok(WatchResult {
                             matched: true,
                             idle_timed_out: false,
@@ -3564,14 +3642,17 @@ impl CubitEngine {
                 break;
             }
             if let Some(ref sub) = value_sub {
-                let mut wait_cap = rem_deadline.min(Duration::from_millis(250));
+                let fallback_ms = if saw_event { 1000 } else { 250 };
+                let mut wait_cap = rem_deadline.min(Duration::from_millis(fallback_ms));
                 if watch_start.elapsed() < min_wait {
                     wait_cap = wait_cap.min(min_wait.saturating_sub(watch_start.elapsed()));
                 } else if let Some(idle_dur) = idle_wake_dur {
                     let rem_idle = idle_dur.saturating_sub(last_new_line_at.elapsed());
                     wait_cap = wait_cap.min(rem_idle.max(Duration::from_millis(5)));
                 }
-                let _ = sub.wait_timeout(wait_cap);
+                if sub.wait_timeout(wait_cap) {
+                    saw_event = true;
+                }
             } else {
                 let poll_dur = Duration::from_millis(poll_ms);
                 let spent = poll_t0.elapsed();
@@ -3600,34 +3681,34 @@ impl CubitEngine {
         })
     }
 
-    /// Zero-pixel settlement polling a UIA `ValuePattern` node directly (~0.1-0.2ms per read).
+    /// Zero-pixel settlement waiting on a UIA `ValuePattern` node directly (~0.1-0.2ms per read),
+    /// with optional instant prompt/ready sentinel early-exit (`stop_on_ocr_contains`).
     /// Works even when the target window is occluded or minimized (`IsIconic=true`).
     fn wait_until_settled_uia_value(
         &self,
         target_hwnd: u64,
         src: &str,
         pre_hash: u64,
+        pre_lines: &[String],
+        value_sub: Option<crate::introspect::uia::UiaValueSubscription>,
         opts: &SettleOptions,
-    ) -> (bool, bool, Option<u64>, u64) {
+    ) -> (bool, bool, Option<u64>, u64, Option<UiaNodeValue>) {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         let t0 = Instant::now();
         if !opts.enabled {
-            return (true, false, None, 0);
+            return (true, false, None, 0, None);
         }
 
         let is_ref = src.starts_with("@e");
-        let value_sub = self
-            .uia
-            .subscribe_value_changed(
-                if is_ref { Some(src.to_string()) } else { None },
-                target_hwnd,
-                if is_ref { None } else { Some(src.to_string()) },
-                200,
-            )
-            .ok();
-        let read_hash = || -> Option<u64> {
+        let stop_needles: Vec<String> = opts
+            .stop_on_ocr_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let read_val = || -> Option<(u64, UiaNodeValue)> {
             let val = if is_ref {
                 self.uia
                     .read_value(Some(src.to_string()), target_hwnd, None, 250)
@@ -3639,7 +3720,7 @@ impl CubitEngine {
             };
             let mut hasher = DefaultHasher::new();
             val.value.hash(&mut hasher);
-            Some(hasher.finish())
+            Some((hasher.finish(), val))
         };
 
         let first_wait = Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 3000));
@@ -3649,6 +3730,7 @@ impl CubitEngine {
         let poll_interval = Duration::from_millis(12);
 
         let mut last_hash = pre_hash;
+        let mut last_val: Option<UiaNodeValue> = None;
         let mut observed_change = false;
         let mut first_change_us: Option<u64> = None;
         let mut last_change_at = t0;
@@ -3656,9 +3738,9 @@ impl CubitEngine {
         loop {
             let elapsed = t0.elapsed();
             if elapsed >= max_wait {
-                return (false, observed_change, first_change_us, elapsed_us(t0));
+                return (false, observed_change, first_change_us, elapsed_us(t0), last_val);
             }
-            if let Some(h) = read_hash() {
+            if let Some((h, val)) = read_val() {
                 if h != last_hash {
                     last_hash = h;
                     if !observed_change {
@@ -3666,14 +3748,30 @@ impl CubitEngine {
                         first_change_us = Some(elapsed_us(t0));
                     }
                     last_change_at = Instant::now();
+                    // Instant sentinel early exit (0 ms trailing quiet wait!) when a ready/prompt
+                    // token appears on the newly appended trailing lines after `min_settle`.
+                    if !stop_needles.is_empty() && elapsed >= min_settle {
+                        let cur_lines = split_uia_value_lines(&val.value);
+                        let diff = extract_exact_text_diff_lines(pre_lines, &cur_lines);
+                        let hit = diff.iter().rev().take(2).any(|line| {
+                            let low = line.to_ascii_lowercase();
+                            stop_needles.iter().any(|n| low.contains(n.as_str()))
+                        });
+                        if hit {
+                            return (true, true, first_change_us, elapsed_us(t0), Some(val));
+                        }
+                    }
+                    last_val = Some(val);
+                } else if last_val.is_none() {
+                    last_val = Some(val);
                 }
             }
             if observed_change {
                 if elapsed >= min_settle && last_change_at.elapsed() >= quiet_ms {
-                    return (true, true, first_change_us, elapsed_us(t0));
+                    return (true, true, first_change_us, elapsed_us(t0), last_val);
                 }
             } else if elapsed >= first_wait {
-                return (true, false, None, elapsed_us(t0));
+                return (true, false, None, elapsed_us(t0), last_val);
             }
             if let Some(ref sub) = value_sub {
                 let rem_max = max_wait.saturating_sub(t0.elapsed());
@@ -3738,19 +3836,10 @@ impl CubitEngine {
         } else {
             window_rect
         };
-        let use_occluded_settle = target_hwnd != 0
-            && (req.observe.capture_occluded_window
-                || (explicit_win
-                    && occ_check_roi
-                        .map(|r| Self::is_window_roi_occluded(target_hwnd, r))
-                        .unwrap_or(false)))
-            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
-
         let uia_value_settle_src: Option<String> = if req.settle.enabled
             && !req.observe.uia_read_values.is_empty()
             && !req.observe.include_image
             && !req.observe.include_ocr
-            && req.settle.stop_on_ocr_contains.is_empty()
             && target_hwnd != 0
         {
             req.observe
@@ -3762,7 +3851,17 @@ impl CubitEngine {
         } else {
             None
         };
+        let use_occluded_settle = uia_value_settle_src.is_none()
+            && target_hwnd != 0
+            && (req.observe.capture_occluded_window
+                || (explicit_win
+                    && occ_check_roi
+                        .map(|r| Self::is_window_roi_occluded(target_hwnd, r))
+                        .unwrap_or(false)))
+            && crate::introspect::windows::is_window_responsive(target_hwnd, 25);
 
+        let mut uia_value_sub: Option<crate::introspect::uia::UiaValueSubscription> = None;
+        let mut uia_pre_lines: Vec<String> = Vec::new();
         let pre_hash = if let Some(ref src) = uia_value_settle_src {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -3776,7 +3875,20 @@ impl CubitEngine {
                     .read_value(None, target_hwnd, Some(src.clone()), 250)
                     .ok()
             };
+            // Subscribe BEFORE execute_actions so even immediate < 2ms local echoes wake cleanly.
+            uia_value_sub = self
+                .uia
+                .subscribe_value_changed(
+                    if is_ref { Some(src.clone()) } else { None },
+                    target_hwnd,
+                    if is_ref { None } else { Some(src.clone()) },
+                    200,
+                )
+                .ok();
             val.map(|v| {
+                if !req.settle.stop_on_ocr_contains.is_empty() {
+                    uia_pre_lines = split_uia_value_lines(&v.value);
+                }
                 let mut hasher = DefaultHasher::new();
                 v.value.hash(&mut hasher);
                 hasher.finish()
@@ -3806,10 +3918,20 @@ impl CubitEngine {
         let actions_us = elapsed_us(t_act);
 
         let extract_only_roi = !req.observe.include_image && eff_crop.is_some();
+        let mut prefetched_uia_value: Option<(String, UiaNodeValue)> = None;
         let (settled, observed_change, first_change_us, settle_us, prefetched_frame, prefetched_ocr) =
             if let Some(ref src) = uia_value_settle_src {
-                let (s, o, f, su) =
-                    self.wait_until_settled_uia_value(target_hwnd, src, pre_hash, &req.settle);
+                let (s, o, f, su, pv) = self.wait_until_settled_uia_value(
+                    target_hwnd,
+                    src,
+                    pre_hash,
+                    &uia_pre_lines,
+                    uia_value_sub,
+                    &req.settle,
+                );
+                if let Some(v) = pv {
+                    prefetched_uia_value = Some((src.clone(), v));
+                }
                 (s, o, f, su, None, None)
             } else if req.settle.enabled && !req.settle.stop_on_ocr_contains.is_empty() {
                 if let Some(wr) = window_rect {
@@ -3888,6 +4010,7 @@ impl CubitEngine {
             prefetched_frame,
             prefetched_is_crop,
             prefetched_ocr,
+            prefetched_uia_value,
         )?;
         observation.timing.actions_us = actions_us;
         observation.timing.first_change_us = first_change_us;

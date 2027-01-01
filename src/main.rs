@@ -144,6 +144,9 @@ enum Command {
         /// Read full untruncated UIA ValuePattern text for matching `@eN` ref or node name substring (repeatable)
         #[arg(long = "read-value")]
         read_values: Vec<String>,
+        /// Return only new/changed lines for `--read-value` since last observation/watch
+        #[arg(long = "read-value-diff")]
+        read_value_diff: bool,
         /// Skip UIA tree extraction
         #[arg(long)]
         no_uia: bool,
@@ -249,6 +252,9 @@ enum Command {
         /// Read full untruncated UIA ValuePattern text for matching `@eN` ref or node name substring (repeatable)
         #[arg(long = "read-value")]
         read_values: Vec<String>,
+        /// Return only new/changed lines for `--read-value` since last observation/watch
+        #[arg(long = "read-value-diff")]
+        read_value_diff: bool,
         /// Skip UIA tree extraction on observe
         #[arg(long)]
         no_uia: bool,
@@ -813,6 +819,7 @@ fn main() -> Result<()> {
             ocr_crop,
             ocr_crop_norm,
             read_values,
+            read_value_diff,
             no_uia,
             no_image,
             json: as_json,
@@ -841,6 +848,7 @@ fn main() -> Result<()> {
                 ocr_crop_norm: parsed_crop_norm,
                 ocr_diff: *ocr_diff,
                 uia_read_values: read_values.clone(),
+                uia_read_value_diff: *read_value_diff,
                 capture_occluded_window: *occluded,
                 ..Default::default()
             };
@@ -1002,6 +1010,7 @@ fn main() -> Result<()> {
             stop_ocr,
             min_settle_ms,
             read_values,
+            read_value_diff,
             no_uia,
             no_image,
             json: as_json,
@@ -1202,6 +1211,9 @@ fn main() -> Result<()> {
                 }
                 if !read_values.is_empty() {
                     req.observe.uia_read_values.extend(read_values.clone());
+                }
+                if *read_value_diff {
+                    req.observe.uia_read_value_diff = true;
                 }
                 if *no_uia {
                     req.observe.include_uia = false;
@@ -2008,11 +2020,17 @@ mod tests {
             "Status",
             "--read-value",
             "@e55",
+            "--read-value-diff",
         ])
-        .expect("parse observe --read-value");
+        .expect("parse observe --read-value --read-value-diff");
         match obs_cli.cmd {
-            Command::Observe { read_values, .. } => {
+            Command::Observe {
+                read_values,
+                read_value_diff,
+                ..
+            } => {
                 assert_eq!(read_values, vec!["Status", "@e55"]);
+                assert!(read_value_diff);
             }
             _ => panic!("expected Observe command"),
         }
@@ -2024,16 +2042,19 @@ mod tests {
             "@e20=status",
             "--read-value",
             "Output",
+            "--read-value-diff",
         ])
-        .expect("parse step --set-line --read-value");
+        .expect("parse step --set-line --read-value --read-value-diff");
         match step_cli.cmd {
             Command::Step {
                 set_line_values,
                 read_values,
+                read_value_diff,
                 ..
             } => {
                 assert_eq!(set_line_values, vec!["@e20=status"]);
                 assert_eq!(read_values, vec!["Output"]);
+                assert!(read_value_diff);
             }
             _ => panic!("expected Step command"),
         }

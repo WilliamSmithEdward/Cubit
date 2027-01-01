@@ -1014,7 +1014,7 @@ impl UiaWorkerState {
         unsafe {
             if let Some(ref pat) = c.value_pattern {
                 if let Ok(bstr) = pat.CurrentValue() {
-                    return Ok(normalize_raw_uia_value(&bstr.to_string()));
+                    return Ok(normalize_raw_uia_value(bstr.to_string()));
                 }
                 c.value_pattern = None;
             }
@@ -1024,10 +1024,10 @@ impl UiaWorkerState {
             {
                 let bstr = pat.CurrentValue()?;
                 c.value_pattern = Some(pat);
-                return Ok(normalize_raw_uia_value(&bstr.to_string()));
+                return Ok(normalize_raw_uia_value(bstr.to_string()));
             }
             let var = c.element.GetCurrentPropertyValue(UIA_ValueValuePropertyId)?;
-            Ok(normalize_raw_uia_value(&var.to_string()))
+            Ok(normalize_raw_uia_value(var.to_string()))
         }
     }
 
@@ -1172,7 +1172,10 @@ impl UiaWorkerState {
     }
 }
 
-fn normalize_raw_uia_value(s: &str) -> String {
+fn normalize_raw_uia_value(s: String) -> String {
+    if !s.contains('\r') {
+        return s;
+    }
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
