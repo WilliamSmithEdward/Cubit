@@ -3425,6 +3425,7 @@ impl CubitEngine {
         let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
         let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
         let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
+        let mut saw_event = false;
         let fast_path = Some(
             if value_sub.is_some() {
                 "uia_value_event"
@@ -3610,14 +3611,17 @@ impl CubitEngine {
                 break;
             }
             if let Some(ref sub) = value_sub {
-                let mut wait_cap = rem_deadline.min(Duration::from_millis(250));
+                let fallback_ms = if saw_event { 1000 } else { 250 };
+                let mut wait_cap = rem_deadline.min(Duration::from_millis(fallback_ms));
                 if watch_start.elapsed() < min_wait {
                     wait_cap = wait_cap.min(min_wait.saturating_sub(watch_start.elapsed()));
                 } else if let Some(idle_dur) = idle_wake_dur {
                     let rem_idle = idle_dur.saturating_sub(last_new_line_at.elapsed());
                     wait_cap = wait_cap.min(rem_idle.max(Duration::from_millis(5)));
                 }
-                let _ = sub.wait_timeout(wait_cap);
+                if sub.wait_timeout(wait_cap) {
+                    saw_event = true;
+                }
             } else {
                 let poll_dur = Duration::from_millis(poll_ms);
                 let spent = poll_t0.elapsed();
@@ -3646,13 +3650,15 @@ impl CubitEngine {
         })
     }
 
-    /// Zero-pixel settlement waiting on a UIA `ValuePattern` node directly (~0.1-0.2ms per read).
+    /// Zero-pixel settlement waiting on a UIA `ValuePattern` node directly (~0.1-0.2ms per read),
+    /// with optional instant prompt/ready sentinel early-exit (`stop_on_ocr_contains`).
     /// Works even when the target window is occluded or minimized (`IsIconic=true`).
     fn wait_until_settled_uia_value(
         &self,
         target_hwnd: u64,
         src: &str,
         pre_hash: u64,
+        pre_lines: &[String],
         value_sub: Option<crate::introspect::uia::UiaValueSubscription>,
         opts: &SettleOptions,
     ) -> (bool, bool, Option<u64>, u64) {
@@ -3665,7 +3671,13 @@ impl CubitEngine {
         }
 
         let is_ref = src.starts_with("@e");
-        let read_hash = || -> Option<u64> {
+        let stop_needles: Vec<String> = opts
+            .stop_on_ocr_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let read_val = || -> Option<(u64, String)> {
             let val = if is_ref {
                 self.uia
                     .read_value(Some(src.to_string()), target_hwnd, None, 250)
@@ -3677,7 +3689,7 @@ impl CubitEngine {
             };
             let mut hasher = DefaultHasher::new();
             val.value.hash(&mut hasher);
-            Some(hasher.finish())
+            Some((hasher.finish(), val.value))
         };
 
         let first_wait = Duration::from_millis(opts.first_change_timeout_ms.clamp(20, 3000));
@@ -3696,7 +3708,7 @@ impl CubitEngine {
             if elapsed >= max_wait {
                 return (false, observed_change, first_change_us, elapsed_us(t0));
             }
-            if let Some(h) = read_hash() {
+            if let Some((h, raw_text)) = read_val() {
                 if h != last_hash {
                     last_hash = h;
                     if !observed_change {
@@ -3704,6 +3716,19 @@ impl CubitEngine {
                         first_change_us = Some(elapsed_us(t0));
                     }
                     last_change_at = Instant::now();
+                    // Instant sentinel early exit (0 ms trailing quiet wait!) when a ready/prompt
+                    // token appears on the newly appended trailing lines after `min_settle`.
+                    if !stop_needles.is_empty() && elapsed >= min_settle {
+                        let cur_lines = split_uia_value_lines(&raw_text);
+                        let diff = extract_exact_text_diff_lines(pre_lines, &cur_lines);
+                        let hit = diff.iter().rev().take(2).any(|line| {
+                            let low = line.to_ascii_lowercase();
+                            stop_needles.iter().any(|n| low.contains(n.as_str()))
+                        });
+                        if hit {
+                            return (true, true, first_change_us, elapsed_us(t0));
+                        }
+                    }
                 }
             }
             if observed_change {
@@ -3788,7 +3813,6 @@ impl CubitEngine {
             && !req.observe.uia_read_values.is_empty()
             && !req.observe.include_image
             && !req.observe.include_ocr
-            && req.settle.stop_on_ocr_contains.is_empty()
             && target_hwnd != 0
         {
             req.observe
@@ -3802,6 +3826,7 @@ impl CubitEngine {
         };
 
         let mut uia_value_sub: Option<crate::introspect::uia::UiaValueSubscription> = None;
+        let mut uia_pre_lines: Vec<String> = Vec::new();
         let pre_hash = if let Some(ref src) = uia_value_settle_src {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -3826,6 +3851,9 @@ impl CubitEngine {
                 )
                 .ok();
             val.map(|v| {
+                if !req.settle.stop_on_ocr_contains.is_empty() {
+                    uia_pre_lines = split_uia_value_lines(&v.value);
+                }
                 let mut hasher = DefaultHasher::new();
                 v.value.hash(&mut hasher);
                 hasher.finish()
@@ -3861,6 +3889,7 @@ impl CubitEngine {
                     target_hwnd,
                     src,
                     pre_hash,
+                    &uia_pre_lines,
                     uia_value_sub,
                     &req.settle,
                 );
