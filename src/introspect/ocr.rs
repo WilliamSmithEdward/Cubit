@@ -859,9 +859,11 @@ pub fn recognize_frame_incremental(
 }
 
 /// Strips ASCII control characters and Unicode bidi/zero-width spoofing codepoints from
-/// untrusted screen-captured OCR text before returning it to an agent.
+/// untrusted screen-captured OCR text, and normalizes monospace slashed-zero OCR confusables
+/// (`Ø`/`ø`) back to `'0'` strictly inside numeric or hexadecimal token contexts.
 pub fn sanitize_ocr_text(raw: &str) -> String {
-    raw.chars()
+    let cleaned: String = raw
+        .chars()
         .filter(|&c| {
             let u = c as u32;
             if (u <= 0x1F && c != '\n' && c != '\t') || u == 0x7F {
@@ -875,7 +877,41 @@ pub fn sanitize_ocr_text(raw: &str) -> String {
             }
             true
         })
-        .collect()
+        .collect();
+    normalize_numeric_slashed_zero(&cleaned)
+}
+
+/// Converts slashed-zero OCR misreads (`Ø`/`ø`, common on Consolas/Cascadia/JetBrains Mono) to
+/// `'0'` strictly when adjacent to numeric/hex characters, leaving genuine Nordic prose untouched.
+fn normalize_numeric_slashed_zero(s: &str) -> String {
+    if !s.contains('Ø') && !s.contains('ø') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == 'Ø' || c == 'ø' {
+            let prev = i.checked_sub(1).and_then(|k| chars.get(k)).copied();
+            let next = chars.get(i + 1).copied();
+            let is_num_ctx = |o: Option<char>| {
+                matches!(
+                    o,
+                    Some('0'..='9' | '.' | '%' | ':' | '=' | '+' | '-' | 'Ø' | 'ø')
+                )
+            };
+            let is_hex_prefix = matches!(next, Some('x' | 'X'))
+                && matches!(
+                    chars.get(i + 2),
+                    Some('0'..='9' | 'a'..='f' | 'A'..='F' | 'Ø' | 'ø')
+                );
+            if is_num_ctx(prev) || is_num_ctx(next) || is_hex_prefix {
+                out.push('0');
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Runs native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`) directly on a captured BGRA frame,
@@ -951,18 +987,11 @@ pub fn recognize_frame(frame: &RawFrame) -> Result<OcrResult> {
                         let dg = (s_row[off + 1] as i16 - bg_g).abs() as i32;
                         let dr = (s_row[off + 2] as i16 - bg_r).abs() as i32;
                         let delta = db.max(dg).max(dr);
-                        // ClearType-halo-free linear ramp [42..145]: discards subpixel RGB fringes
-                        // that otherwise bloat thin monospace stems while keeping single-channel
-                        // colored text (red/green/blue/amber) at full solid contrast.
-                        const HALO_LO: i32 = 42;
-                        const INK_HI: i32 = 145;
-                        let ink = if delta <= HALO_LO {
-                            0u8
-                        } else if delta >= INK_HI {
-                            255u8
-                        } else {
-                            (((delta - HALO_LO) * 255) / (INK_HI - HALO_LO)) as u8
-                        };
+                        // Smooth zero-deadzone linear contrast ramp [0..210]: preserves ClearType
+                        // subpixel anti-aliasing on thin horizontal crossbars and dim ANSI colors
+                        // (preventing broken digits/brackets) while normalizing to dark-on-light.
+                        const INK_HI: i32 = 210;
+                        let ink = ((delta * 255) / INK_HI).min(255) as u8;
                         let v = 255u8 - ink;
                         *d_row.add(off) = v;
                         *d_row.add(off + 1) = v;
@@ -1701,5 +1730,141 @@ mod tests {
                 "Ready>",
             ]
         );
+    }
+
+    #[test]
+    fn normalizes_slashed_zero_only_in_numeric_and_hex_contexts() {
+        assert_eq!(
+            sanitize_ocr_text("13ØV 243ØØX Ø.ØØ% HWND=øx4AØ874 T:4Ø"),
+            "130V 24300X 0.00% HWND=0x4A0874 T:40"
+        );
+        assert_eq!(
+            sanitize_ocr_text("Søren visits Øresund in København"),
+            "Søren visits Øresund in København"
+        );
+    }
+
+    #[test]
+    fn dark_mode_colored_monospace_ocr_preserves_digits_and_brackets() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CreateCompatibleDC,
+            CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DT_LEFT, DT_NOCLIP,
+            DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FillRect, HDC, SelectObject,
+            SetBkMode, SetTextColor, TRANSPARENT,
+        };
+
+        let test_lines: [(&str, u32); 4] = [
+            ("241H 130V 24300X 0.00% 166C T:44", 0x00999999),
+            ("194H 90V 12997X 0.00% 166C T:40", 0x00309030),
+            ("PID=24096 HWND=0x4A0874 Status: Ready [5/6] 237H 120V", 0x00C07040),
+            ("a small canteen [5] | an iron ration [6] | T:43", 0x00666670),
+        ];
+
+        let w = 980i32;
+        let row_h = 22i32;
+        let h = 24 + (test_lines.len() as i32) * row_h + 24;
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+        let bgra = unsafe {
+            let hdc = CreateCompatibleDC(HDC::default());
+            let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection");
+            let old_bm = SelectObject(hdc, hbm);
+            let bg_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0017110D));
+            let full_rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            FillRect(hdc, &full_rc, bg_brush);
+            let _ = DeleteObject(bg_brush);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let mut face = [0u16; 32];
+            for (i, u) in "Consolas".encode_utf16().enumerate() {
+                face[i] = u;
+            }
+            let hfont = CreateFontW(
+                -16,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                0x31,
+                windows::core::PCWSTR(face.as_ptr()),
+            );
+            let old_font = SelectObject(hdc, hfont);
+            for (idx, (text, colorref)) in test_lines.iter().enumerate() {
+                SetTextColor(hdc, windows::Win32::Foundation::COLORREF(*colorref));
+                let mut rc = RECT {
+                    left: 16,
+                    top: 16 + (idx as i32) * row_h,
+                    right: w - 16,
+                    bottom: 16 + ((idx as i32) + 1) * row_h,
+                };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                let _ = DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_SINGLELINE | DT_NOCLIP);
+            }
+            let len = (w as usize) * (h as usize) * 4;
+            let mut out = vec![0u8; len];
+            ptr::copy_nonoverlapping(bits as *const u8, out.as_mut_ptr(), len);
+            SelectObject(hdc, old_font);
+            SelectObject(hdc, old_bm);
+            let _ = DeleteObject(hfont);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc);
+            out
+        };
+
+        let frame = RawFrame {
+            bgra,
+            width: w as u32,
+            height: h as u32,
+            rect: Rect::new(0, 0, w, h),
+            seq: 0,
+            backend: "test",
+            dirty_rects: Vec::new(),
+        };
+        let res = recognize_frame(&frame).expect("WinRT OCR on dark Consolas frame");
+        for expected in [
+            "241H",
+            "130V",
+            "24300X",
+            "0.00%",
+            "194H",
+            "90V",
+            "12997X",
+            "PID=24096",
+            "HWND=0x4A0874",
+            "237H",
+            "120V",
+            "[5]",
+            "[6]",
+        ] {
+            assert!(
+                res.text.contains(expected),
+                "expected dark-mode OCR text to contain '{expected}', got:\n{}",
+                res.text
+            );
+        }
     }
 }

@@ -239,11 +239,13 @@ fn mut_thread_main(
             ..Default::default()
         });
 
+        let vd = crate::dpi::virtual_desktop_rect();
         let mut rng = SplitMix::new(seed ^ ((tier as u64) << 44));
-        let start_x = 90 + (rng.next() % 80) as i32;
-        let start_y = 80 + (rng.next() % 60) as i32;
         let win_w = 680;
         let win_h = 420;
+        let max_start_x = (vd.x + vd.width - win_w - 8).max(vd.x);
+        let start_x = (90 + (rng.next() % 80) as i32).min(max_start_x);
+        let start_y = 80 + (rng.next() % 60) as i32;
 
         let title = wide(&format!("Cubit Mutation Sandbox T{tier} Seed={seed}"));
         let Ok(hwnd) = CreateWindowExW(

@@ -527,20 +527,40 @@ pub fn run_multiproc_worker(bus_name: &str, role: &str) -> Result<()> {
             });
         }
 
-        let (win_title, wx, wy, ww, wh) = match role {
-            "t16_host" => (format!("CubitMP T16 HostSheet S{seed}"), 60, 70, 500, 310),
-            "t16_ide" => (format!("CubitMP T16 IdeWorkbench S{seed}"), 580, 70, 560, 340),
-            "t17_editor" => (format!("CubitMP T17 EditorHost S{seed}"), 60, 75, 560, 330),
-            "t17_analyzer" => (format!("CubitMP T17 AnalyzerDaemon S{seed}"), 640, 75, 480, 250),
-            "t18_workbench" => (format!("CubitMP T18 WorkbenchHost S{seed}"), 60, 75, 595, 390),
-            "t18_inspector" => (format!("CubitMP T18 LayoutController S{seed}"), 675, 75, 440, 250),
-            "t19_alpha" => (format!("CubitMP T19 HostExcelSim S{seed}"), 60, 75, 540, 360),
-            "t19_beta" => (format!("CubitMP T19 HostWordSim S{seed}"), 620, 75, 520, 330),
-            "t20_host" => (format!("CubitMP T20 OfficeHost S{seed}"), 45, 55, 450, 250),
-            "t20_ide" => (format!("CubitMP T20 XlideWorkbench S{seed}"), 515, 55, 650, 440),
-            "t20_analyzer" => (format!("CubitMP T20 VbaAnalyzer S{seed}"), 45, 325, 450, 200),
-            "t20_bystander" => ("Unrelated Private Browser - DO NOT TOUCH".to_string(), 1180, 55, 310, 210),
-            _ => return Err(anyhow!("Unknown mp-worker role '{role}'")),
+        let vd = crate::dpi::virtual_desktop_rect();
+        let narrow = vd.width < 1180;
+        let (win_title, wx, wy, ww, wh) = if narrow {
+            match role {
+                "t16_host" => (format!("CubitMP T16 HostSheet S{seed}"), vd.x + 12, vd.y + 24, 500, 310),
+                "t16_ide" => (format!("CubitMP T16 IdeWorkbench S{seed}"), vd.x + 12, vd.y + 350, 560, 340),
+                "t17_editor" => (format!("CubitMP T17 EditorHost S{seed}"), vd.x + 12, vd.y + 24, 560, 330),
+                "t17_analyzer" => (format!("CubitMP T17 AnalyzerDaemon S{seed}"), vd.x + 12, vd.y + 370, 480, 250),
+                "t18_workbench" => (format!("CubitMP T18 WorkbenchHost S{seed}"), vd.x + 12, vd.y + 24, 595, 390),
+                "t18_inspector" => (format!("CubitMP T18 LayoutController S{seed}"), vd.x + 12, vd.y + 430, 440, 250),
+                "t19_alpha" => (format!("CubitMP T19 HostExcelSim S{seed}"), vd.x + 12, vd.y + 24, 540, 360),
+                "t19_beta" => (format!("CubitMP T19 HostWordSim S{seed}"), vd.x + 12, vd.y + 400, 520, 330),
+                "t20_host" => (format!("CubitMP T20 OfficeHost S{seed}"), vd.x + 12, vd.y + 16, 450, 250),
+                "t20_ide" => (format!("CubitMP T20 XlideWorkbench S{seed}"), vd.x + 12, vd.y + 280, 650, 440),
+                "t20_analyzer" => (format!("CubitMP T20 VbaAnalyzer S{seed}"), vd.x + 12, vd.y + 735, 450, 200),
+                "t20_bystander" => ("Unrelated Private Browser - DO NOT TOUCH".to_string(), vd.x + 12, vd.y + 950, 310, 210),
+                _ => return Err(anyhow!("Unknown mp-worker role '{role}'")),
+            }
+        } else {
+            match role {
+                "t16_host" => (format!("CubitMP T16 HostSheet S{seed}"), 60, 70, 500, 310),
+                "t16_ide" => (format!("CubitMP T16 IdeWorkbench S{seed}"), 580, 70, 560, 340),
+                "t17_editor" => (format!("CubitMP T17 EditorHost S{seed}"), 60, 75, 560, 330),
+                "t17_analyzer" => (format!("CubitMP T17 AnalyzerDaemon S{seed}"), 640, 75, 480, 250),
+                "t18_workbench" => (format!("CubitMP T18 WorkbenchHost S{seed}"), 60, 75, 595, 390),
+                "t18_inspector" => (format!("CubitMP T18 LayoutController S{seed}"), 675, 75, 440, 250),
+                "t19_alpha" => (format!("CubitMP T19 HostExcelSim S{seed}"), 60, 75, 540, 360),
+                "t19_beta" => (format!("CubitMP T19 HostWordSim S{seed}"), 620, 75, 520, 330),
+                "t20_host" => (format!("CubitMP T20 OfficeHost S{seed}"), 45, 55, 450, 250),
+                "t20_ide" => (format!("CubitMP T20 XlideWorkbench S{seed}"), 515, 55, 650, 440),
+                "t20_analyzer" => (format!("CubitMP T20 VbaAnalyzer S{seed}"), 45, 325, 450, 200),
+                "t20_bystander" => ("Unrelated Private Browser - DO NOT TOUCH".to_string(), 1180, 55, 310, 210),
+                _ => return Err(anyhow!("Unknown mp-worker role '{role}'")),
+            }
         };
 
         let tw = wide(&win_title);
@@ -1355,13 +1375,17 @@ unsafe fn spawn_t20_modal(owner_hwnd: HWND) -> usize {
         return 0;
     };
     let title = wide("Xlide Cross-Proc Interrupt");
+    let modal_x = {
+        let vd = crate::dpi::virtual_desktop_rect();
+        560i32.min((vd.x + vd.width - 380).max(vd.x + 12))
+    };
     let Ok(mh) = (unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST,
             w!("CubitMpModalClass"),
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            560,
+            modal_x,
             160,
             370,
             165,

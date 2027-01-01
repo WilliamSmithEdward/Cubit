@@ -2722,12 +2722,17 @@ impl CubitEngine {
         let mut last_ocr_fast_path: Option<String> = None;
 
         // Ensure baseline lines exist for this HWND so old lines never trigger wake/reflex rules.
-        let mut cur_known_lines: Vec<String> = self
-            .last_ocr_lines
-            .lock()
-            .get(&target_hwnd)
-            .cloned()
-            .unwrap_or_default();
+        // When `reset_baseline` is true, snapshot the live ROI right before `initial_actions`
+        // so lines accumulated during the inter-turn gap do not trigger wake/reflex rules.
+        let mut cur_known_lines: Vec<String> = if req.reset_baseline {
+            Vec::new()
+        } else {
+            self.last_ocr_lines
+                .lock()
+                .get(&target_hwnd)
+                .cloned()
+                .unwrap_or_default()
+        };
         let had_prior_baseline = !cur_known_lines.is_empty();
         if cur_known_lines.is_empty() {
             let t_cap = Instant::now();
@@ -2793,7 +2798,7 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
-        let reflex_compiled: Vec<(usize, Vec<String>)> = req
+        let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
             .reflex_rules
             .iter()
             .enumerate()
@@ -2805,16 +2810,22 @@ impl CubitEngine {
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_ascii_lowercase())
                         .collect(),
+                    r.exclude_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
                 )
             })
             .collect();
 
         let mut accumulated_diff_lines: Vec<String> = Vec::new();
         // Zero-gap inter-turn backlog check: if we already have a cached OCR baseline from a prior
-        // step/watch turn and are continuing to watch without initial actions, immediately inspect
-        // the current live frame so events that arrived during the inter-turn thinking gap wake in
-        // ~25ms instead of timing out!
-        let mut pending_eval = had_prior_baseline && req.initial_actions.is_empty();
+        // step/watch turn and are continuing to watch without initial actions (and not resetting
+        // baseline), immediately inspect the current live frame so events that arrived during the
+        // inter-turn thinking gap wake in ~25ms instead of timing out!
+        let mut pending_eval =
+            !req.reset_baseline && had_prior_baseline && req.initial_actions.is_empty();
         let mut skip_next_coalesce = pending_eval;
         let mut last_dxgi_roi_hash: u64 = 0;
         let mut last_dxgi_stage_hash: u64 = if !use_occluded {
@@ -2984,65 +2995,70 @@ impl CubitEngine {
                     let fresh_low: Vec<String> =
                         fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
 
-                    // Priority 1: Emergency and continuous local reflex rules (<15ms reaction!).
-                    for (rule_idx, needles) in &reflex_compiled {
-                        if needles.is_empty() {
-                            continue;
-                        }
-                        let rule = &req.reflex_rules[*rule_idx];
-                        if rule.max_triggers > 0 && reflex_fire_counts[*rule_idx] >= rule.max_triggers {
-                            continue;
-                        }
-                        if rule.cooldown_ms > 0 {
-                            if let Some(prev_at) = reflex_last_fired[*rule_idx] {
-                                if prev_at.elapsed() < Duration::from_millis(rule.cooldown_ms) {
-                                    continue;
+                    let eligible_rules: Vec<bool> = req
+                        .reflex_rules
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, rule)| {
+                            if rule.max_triggers > 0 && reflex_fire_counts[idx] >= rule.max_triggers {
+                                return false;
+                            }
+                            if rule.cooldown_ms > 0 {
+                                if let Some(prev_at) = reflex_last_fired[idx] {
+                                    if prev_at.elapsed() < Duration::from_millis(rule.cooldown_ms) {
+                                        return false;
+                                    }
                                 }
                             }
-                        }
-                        let matched_line = fresh
-                            .iter()
-                            .zip(fresh_low.iter())
-                            .find(|(_, low)| needles.iter().any(|n| low.contains(n)))
-                            .map(|(orig, _)| orig.clone());
+                            true
+                        })
+                        .collect();
 
-                        if let Some(line) = matched_line {
+                    // Three-stage same-frame precedence:
+                    // 1) Stopping reflexes (stop_after == true) always win first (<15ms).
+                    // 2) Wake patterns (wake_on_contains) win before continuous maintenance rules
+                    //    so obsolete `continue` rules never fire on an already-terminating frame.
+                    // 3) Continuous maintenance reflexes (stop_after == false) fire only on
+                    //    steady-state non-terminating frames.
+                    match decide_watch_frame(
+                        &fresh,
+                        &fresh_low,
+                        &req.reflex_rules,
+                        &reflex_compiled,
+                        &eligible_rules,
+                        &wake_needles,
+                    ) {
+                        WatchFrameDecision::StopReflex { rule_idx, line } => {
+                            let rule = &req.reflex_rules[rule_idx];
                             let reflex_actions = self.execute_actions(&rule.actions);
-                            reflex_fire_counts[*rule_idx] += 1;
-                            reflex_last_fired[*rule_idx] = Some(Instant::now());
-                            last_new_line_at = Instant::now();
+                            reflex_fire_counts[rule_idx] += 1;
+                            reflex_last_fired[rule_idx] = Some(Instant::now());
                             reflex_history.push(ReflexTriggerEvent {
                                 rule_name: rule.name.clone(),
                                 matched_line: line,
                                 at_ms: elapsed_us(total_start) / 1000,
-                                stopped: rule.stop_after,
+                                stopped: true,
                                 actions: reflex_actions.clone(),
                             });
-                            if rule.stop_after {
-                                return Ok(WatchResult {
-                                    matched: true,
-                                    idle_timed_out: false,
-                                    matched_pattern: None,
-                                    reflex_triggered: Some(rule.name.clone()),
-                                    initial_actions,
-                                    reflex_actions,
-                                    reflex_history,
-                                    elapsed_us: elapsed_us(total_start),
-                                    actions_us,
-                                    total_cap_us,
-                                    total_ocr_us,
-                                    ocr_runs,
-                                    frames_polled,
-                                    accumulated_diff_lines,
-                                    last_ocr_fast_path,
-                                });
-                            }
+                            return Ok(WatchResult {
+                                matched: true,
+                                idle_timed_out: false,
+                                matched_pattern: None,
+                                reflex_triggered: Some(rule.name.clone()),
+                                initial_actions,
+                                reflex_actions,
+                                reflex_history,
+                                elapsed_us: elapsed_us(total_start),
+                                actions_us,
+                                total_cap_us,
+                                total_ocr_us,
+                                ocr_runs,
+                                frames_polled,
+                                accumulated_diff_lines,
+                                last_ocr_fast_path,
+                            });
                         }
-                    }
-
-                    // Priority 2: Wake patterns (e.g. completion, prompt, alert, status change).
-                    for (orig_pat, low_pat) in &wake_needles {
-                        if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
+                        WatchFrameDecision::Wake { pattern } => {
                             if !post_match.is_zero() {
                                 precise_sleep(post_match);
                                 if explicit_win && target_hwnd != 0 && !req.capture_occluded_window
@@ -3073,7 +3089,7 @@ impl CubitEngine {
                             return Ok(WatchResult {
                                 matched: true,
                                 idle_timed_out: false,
-                                matched_pattern: Some(orig_pat.clone()),
+                                matched_pattern: Some(pattern),
                                 reflex_triggered: None,
                                 initial_actions,
                                 reflex_actions: Vec::new(),
@@ -3088,6 +3104,23 @@ impl CubitEngine {
                                 last_ocr_fast_path,
                             });
                         }
+                        WatchFrameDecision::ContinueReflexes(hits) => {
+                            for (rule_idx, line) in hits {
+                                let rule = &req.reflex_rules[rule_idx];
+                                let reflex_actions = self.execute_actions(&rule.actions);
+                                reflex_fire_counts[rule_idx] += 1;
+                                reflex_last_fired[rule_idx] = Some(Instant::now());
+                                last_new_line_at = Instant::now();
+                                reflex_history.push(ReflexTriggerEvent {
+                                    rule_name: rule.name.clone(),
+                                    matched_line: line,
+                                    at_ms: elapsed_us(total_start) / 1000,
+                                    stopped: false,
+                                    actions: reflex_actions,
+                                });
+                            }
+                        }
+                        WatchFrameDecision::None => {}
                     }
                 }
             }
@@ -4359,6 +4392,75 @@ fn is_lazy_composited_island_class(cls: &str) -> bool {
     cls.starts_with("Chrome_") || cls.contains("WebView")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WatchFrameDecision {
+    StopReflex { rule_idx: usize, line: String },
+    Wake { pattern: String },
+    ContinueReflexes(Vec<(usize, String)>),
+    None,
+}
+
+fn line_matches_rule_needles(line_low: &str, includes: &[String], excludes: &[String]) -> bool {
+    !includes.is_empty()
+        && includes.iter().any(|n| line_low.contains(n))
+        && !excludes.iter().any(|ex| line_low.contains(ex))
+}
+
+fn decide_watch_frame(
+    fresh: &[String],
+    fresh_low: &[String],
+    rules: &[crate::types::WatchReflexRule],
+    compiled: &[(usize, Vec<String>, Vec<String>)],
+    eligible: &[bool],
+    wake_needles: &[(String, String)],
+) -> WatchFrameDecision {
+    // Priority 1: Stopping reflexes (stop_after == true) always take precedence on a frame.
+    for (rule_idx, includes, excludes) in compiled {
+        if !eligible[*rule_idx] || !rules[*rule_idx].stop_after {
+            continue;
+        }
+        if let Some((orig, _)) = fresh
+            .iter()
+            .zip(fresh_low.iter())
+            .find(|(_, low)| line_matches_rule_needles(low, includes, excludes))
+        {
+            return WatchFrameDecision::StopReflex {
+                rule_idx: *rule_idx,
+                line: orig.clone(),
+            };
+        }
+    }
+
+    // Priority 2: Wake patterns win over continuous maintenance reflexes on the same frame.
+    for (orig_pat, low_pat) in wake_needles {
+        if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
+            return WatchFrameDecision::Wake {
+                pattern: orig_pat.clone(),
+            };
+        }
+    }
+
+    // Priority 3: Non-stopping continuous maintenance reflexes.
+    let mut hits = Vec::new();
+    for (rule_idx, includes, excludes) in compiled {
+        if !eligible[*rule_idx] || rules[*rule_idx].stop_after {
+            continue;
+        }
+        if let Some((orig, _)) = fresh
+            .iter()
+            .zip(fresh_low.iter())
+            .find(|(_, low)| line_matches_rule_needles(low, includes, excludes))
+        {
+            hits.push((*rule_idx, orig.clone()));
+        }
+    }
+    if hits.is_empty() {
+        WatchFrameDecision::None
+    } else {
+        WatchFrameDecision::ContinueReflexes(hits)
+    }
+}
+
 /// Extracts concise, high-signal semantic deltas between two snapshots of the same window
 /// (matching controls by stable `(control_type, automation_id, class_name)` identity rather than `@eN`).
 fn summarize_node_deltas(prev: &AxTreeSnapshot, cur: &AxTreeSnapshot, out: &mut Vec<String>) {
@@ -4451,5 +4553,71 @@ mod tests {
         assert!(!is_lazy_composited_island_class("Button"));
         assert!(!is_lazy_composited_island_class("Edit"));
         assert!(!is_lazy_composited_island_class("ToolbarWindow32"));
+    }
+
+    #[test]
+    fn watch_frame_precedence_prefers_stopping_and_wake_over_continue_rules() {
+        use crate::types::WatchReflexRule;
+        let rules = vec![
+            WatchReflexRule {
+                name: "keepalive".into(),
+                match_contains: vec!["ready for next".into()],
+                stop_after: false,
+                ..Default::default()
+            },
+            WatchReflexRule {
+                name: "finish".into(),
+                match_contains: vec!["completed".into()],
+                exclude_contains: vec!["0 completed".into()],
+                stop_after: true,
+                ..Default::default()
+            },
+        ];
+        let compiled = vec![
+            (0usize, vec!["ready for next".into()], vec![]),
+            (1usize, vec!["completed".into()], vec!["0 completed".into()]),
+        ];
+        let eligible = vec![true, true];
+        let wakes = vec![("Build FAILED".to_string(), "build failed".to_string())];
+
+        // Same frame contains BOTH continuous rule ("ready for next") AND stopping rule ("completed"):
+        // stopping rule MUST win without firing the obsolete continuous rule!
+        let f1 = vec![
+            "Step ready for next pass".to_string(),
+            "Job completed successfully".to_string(),
+        ];
+        let f1_low: Vec<String> = f1.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(&f1, &f1_low, &rules, &compiled, &eligible, &wakes),
+            WatchFrameDecision::StopReflex {
+                rule_idx: 1,
+                line: "Job completed successfully".into(),
+            }
+        );
+
+        // Same frame contains BOTH continuous rule AND wake pattern ("Build FAILED"):
+        // wake pattern MUST win without firing the obsolete continuous rule!
+        let f2 = vec![
+            "Step ready for next pass".to_string(),
+            "Build FAILED: exit code 1".to_string(),
+        ];
+        let f2_low: Vec<String> = f2.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(&f2, &f2_low, &rules, &compiled, &eligible, &wakes),
+            WatchFrameDecision::Wake {
+                pattern: "Build FAILED".into(),
+            }
+        );
+
+        // Excluded line ("0 completed") must NOT trigger stopping rule; continuous rule fires cleanly.
+        let f3 = vec![
+            "Status: 0 completed so far".to_string(),
+            "Step ready for next pass".to_string(),
+        ];
+        let f3_low: Vec<String> = f3.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(&f3, &f3_low, &rules, &compiled, &eligible, &wakes),
+            WatchFrameDecision::ContinueReflexes(vec![(0, "Step ready for next pass".into())])
+        );
     }
 }

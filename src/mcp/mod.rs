@@ -1059,14 +1059,15 @@ fn tool_definitions() -> Value {
                     "wake_on_contains": { "type": "array", "items": { "type": "string" } },
                     "reflex_rules": {
                         "type": "array",
-                        "description": "Ordered reflex rules: { name, match_contains, actions, stop_after (default true), cooldown_ms (default 0), max_triggers (default 0) }",
+                        "description": "Ordered reflex rules: { name, match_contains, exclude_contains (optional), actions, stop_after (default true), cooldown_ms (default 0), max_triggers (default 0) }. Stopping rules (stop_after=true) and wake_on_contains take precedence over continuous rules on the same frame.",
                         "items": { "type": "object" }
                     },
                     "max_wait_ms": { "type": "integer", "default": 12000 },
                     "poll_interval_ms": { "type": "integer", "default": 25 },
                     "min_wait_ms": { "type": "integer", "default": 0 },
                     "post_match_ms": { "type": "integer", "default": 45 },
-                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms after min_wait_ms" }
+                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms after min_wait_ms" },
+                    "reset_baseline": { "type": "boolean", "default": false, "description": "Snapshot current ROI right before initial_actions instead of evaluating inter-turn backlog" }
                 }
             }
         },
