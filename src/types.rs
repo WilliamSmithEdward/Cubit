@@ -962,9 +962,26 @@ pub struct WatchReflexRule {
     pub match_contains: Vec<String>,
     #[serde(default)]
     pub actions: Vec<Action>,
-    /// Wake caller right after executing the reflex (default true).
+    /// Wake caller right after executing the reflex (default true). Set to false for continuous
+    /// maintenance reflexes (dismissing toasts, re-triggering periodic actions) that keep watching.
     #[serde(default = "default_true")]
     pub stop_after: bool,
+    /// Minimum milliseconds between consecutive fires of this rule when `stop_after == false`.
+    #[serde(default)]
+    pub cooldown_ms: u64,
+    /// Maximum number of times this rule may fire during one watch call (0 = unlimited when `stop_after == false`).
+    #[serde(default)]
+    pub max_triggers: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflexTriggerEvent {
+    pub rule_name: String,
+    pub matched_line: String,
+    pub at_ms: u64,
+    pub stopped: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub actions: Vec<ActionOutcome>,
 }
 
 /// Condition-gated local watcher request: optionally executes `initial_actions`, monitors
@@ -1049,6 +1066,8 @@ pub struct WatchResult {
     pub initial_actions: Vec<ActionOutcome>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub reflex_actions: Vec<ActionOutcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub reflex_history: Vec<ReflexTriggerEvent>,
     pub elapsed_us: u64,
     pub actions_us: u64,
     pub total_cap_us: u64,
@@ -1384,6 +1403,122 @@ pub struct WorkspaceStepResult {
     pub settled: bool,
     pub workspace_changed: bool,
     pub observation: WorkspaceObserveResult,
+}
+
+fn default_ws_watch_poll_ms() -> u64 {
+    40
+}
+
+/// Multi-process causal watcher request: monitors all matching / authorized processes & windows
+/// simultaneously for modal dialogs, new/closed windows, title changes, UI message-pump deadlocks,
+/// or process crashes, optionally stamping the Flight Recorder and returning a full workspace diff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWatchRequest {
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    #[serde(default)]
+    pub process_names: Vec<String>,
+    #[serde(default)]
+    pub title_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub authorized_only: bool,
+    #[serde(default)]
+    pub initial_actions: Vec<Action>,
+    #[serde(default = "default_true")]
+    pub wake_on_new_window: bool,
+    #[serde(default = "default_true")]
+    pub wake_on_window_close: bool,
+    #[serde(default = "default_true")]
+    pub wake_on_hang: bool,
+    #[serde(default = "default_true")]
+    pub wake_on_process_exit: bool,
+    #[serde(default)]
+    pub wake_on_title_contains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub bookmark_flight_recorder: bool,
+    #[serde(default = "default_true")]
+    pub observe_on_wake: bool,
+    #[serde(default = "default_watch_max_wait_ms")]
+    pub max_wait_ms: u64,
+    #[serde(default = "default_ws_watch_poll_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub idle_wake_ms: Option<u64>,
+}
+
+impl Default for WorkspaceWatchRequest {
+    fn default() -> Self {
+        Self {
+            pids: Vec::new(),
+            process_names: Vec::new(),
+            title_patterns: Vec::new(),
+            authorized_only: true,
+            initial_actions: Vec::new(),
+            wake_on_new_window: true,
+            wake_on_window_close: true,
+            wake_on_hang: true,
+            wake_on_process_exit: true,
+            wake_on_title_contains: Vec::new(),
+            bookmark_flight_recorder: true,
+            observe_on_wake: true,
+            max_wait_ms: default_watch_max_wait_ms(),
+            poll_interval_ms: default_ws_watch_poll_ms(),
+            idle_wake_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceWatchEvent {
+    WindowOpened {
+        hwnd: u64,
+        pid: u32,
+        process_name: String,
+        title: String,
+        rect: Rect,
+    },
+    WindowClosed {
+        hwnd: u64,
+        pid: u32,
+        process_name: String,
+        title: String,
+    },
+    TitleChanged {
+        hwnd: u64,
+        pid: u32,
+        old_title: String,
+        new_title: String,
+    },
+    WindowHung {
+        hwnd: u64,
+        pid: u32,
+        process_name: String,
+        title: String,
+    },
+    ProcessExited {
+        pid: u32,
+        process_name: String,
+        status: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWatchResult {
+    pub matched: bool,
+    #[serde(default)]
+    pub idle_timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub initial_actions: Vec<ActionOutcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub events: Vec<WorkspaceWatchEvent>,
+    pub elapsed_us: u64,
+    pub actions_us: u64,
+    pub polls: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<WorkspaceObserveResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

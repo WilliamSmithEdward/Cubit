@@ -1,8 +1,9 @@
 use crate::dpi::init_dpi_awareness;
 use anyhow::{Result, anyhow};
 use crossbeam_channel::bounded;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -42,7 +43,10 @@ struct WindowState {
     label_hwnd: usize,
 }
 
-static ACTIVE_STATE: parking_lot::Mutex<Option<WindowState>> = parking_lot::Mutex::new(None);
+fn active_states() -> &'static parking_lot::Mutex<HashMap<usize, WindowState>> {
+    static MAP: OnceLock<parking_lot::Mutex<HashMap<usize, WindowState>>> = OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
 
 impl TestTargetWindow {
     pub fn spawn() -> Result<Self> {
@@ -252,11 +256,14 @@ fn run_window_thread(
         )
         .unwrap_or_default();
 
-        *ACTIVE_STATE.lock() = Some(WindowState {
-            click_count,
-            toggle_count,
-            label_hwnd: label_hwnd.0 as usize,
-        });
+        active_states().lock().insert(
+            hwnd.0 as usize,
+            WindowState {
+                click_count,
+                toggle_count,
+                label_hwnd: label_hwnd.0 as usize,
+            },
+        );
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -271,7 +278,7 @@ fn run_window_thread(
         }
 
         closed.store(true, Ordering::Release);
-        *ACTIVE_STATE.lock() = None;
+        active_states().lock().remove(&(hwnd.0 as usize));
     }
 }
 
@@ -287,7 +294,7 @@ unsafe extern "system" fn wnd_proc(
                 let id = wparam.0 & 0xFFFF;
                 let notify = (wparam.0 >> 16) & 0xFFFF;
                 if id == ID_BTN_INC && notify == 0 {
-                    if let Some(st) = ACTIVE_STATE.lock().as_ref() {
+                    if let Some(st) = active_states().lock().get(&(hwnd.0 as usize)) {
                         let c = st.click_count.fetch_add(1, Ordering::AcqRel) + 1;
                         let text: Vec<u16> = format!("Count: {c}\0").encode_utf16().collect();
                         let _ = SetWindowTextW(
@@ -298,7 +305,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = InvalidateRect(hwnd, None, true);
                     let _ = UpdateWindow(hwnd);
                 } else if id == ID_CHK_TOGGLE && notify == 0 {
-                    if let Some(st) = ACTIVE_STATE.lock().as_ref() {
+                    if let Some(st) = active_states().lock().get(&(hwnd.0 as usize)) {
                         st.toggle_count.fetch_add(1, Ordering::AcqRel);
                     }
                     let _ = InvalidateRect(hwnd, None, true);
@@ -315,9 +322,9 @@ unsafe extern "system" fn wnd_proc(
                 let _ = DeleteObject(bg);
 
                 // High-contrast color-flipping swatch so every click guarantees an immediate visible dirty rect!
-                let count = ACTIVE_STATE
+                let count = active_states()
                     .lock()
-                    .as_ref()
+                    .get(&(hwnd.0 as usize))
                     .map(|s| s.click_count.load(Ordering::Acquire))
                     .unwrap_or(0);
                 let palette = [

@@ -12,7 +12,9 @@ use cubit::fuzz_sandbox::run_fuzz_puzzle;
 use cubit::ipc::DEFAULT_PIPE_NAME;
 use cubit::ipc::pipe_client::PipeClient;
 use cubit::ipc::pipe_server::run_pipe_server;
-use cubit::mcp::{format_workspace_text, run_mcp_stdio};
+use cubit::mcp::{
+    format_watch_text, format_workspace_text, format_workspace_watch_text, run_mcp_stdio,
+};
 use cubit::mystery_lab::run_mystery_worker;
 use cubit::script::ScriptRequest;
 use cubit::test_target::run_standalone_test_target;
@@ -21,6 +23,7 @@ use cubit::types::{
     ImageFormat, IntrospectMode, MouseButton, ObserveOptions, ObserveTarget, OverlayMode, Rect,
     SettleOptions, StepRequest, WatchReflexRule, WatchRequest, WatchResult,
     WorkspaceObserveOptions, WorkspaceObserveResult, WorkspaceStepRequest, WorkspaceStepResult,
+    WorkspaceWatchRequest, WorkspaceWatchResult,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -270,6 +273,10 @@ enum Command {
         /// Local reflex UiaInvoke action `<ref>` fired immediately on --reflex-match (repeatable)
         #[arg(long = "reflex-invoke")]
         reflex_invokes: Vec<String>,
+        /// Multi-rule reflex spec (repeatable): `<name>[:continue[:<cooldown_ms>]]:<pat1>|<pat2>=><act1>;;<act2>`
+        /// where each action is `@ref=text`, `@ref`, `key:<chord>`, or `sleep:<ms>`
+        #[arg(long = "rule")]
+        rules: Vec<String>,
         /// Max wall-clock wait in ms (default 12000)
         #[arg(long, default_value_t = 12000)]
         max_wait_ms: u64,
@@ -280,6 +287,36 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         post_match_ms: u64,
         /// Optional inactivity guard in ms: return early if no new OCR lines arrive for this long after min_wait_ms
+        #[arg(long)]
+        idle_wake_ms: Option<u64>,
+        /// Print raw JSON instead of concise summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Multi-process causal watcher for new modal dialogs, window closes, title matches, UI hangs, or process crashes
+    WatchWorkspace {
+        /// Comma-separated process IDs to monitor
+        #[arg(long)]
+        pids: Option<String>,
+        /// Comma-separated window title substrings to monitor
+        #[arg(long)]
+        titles: Option<String>,
+        /// Comma-separated process name substrings to monitor
+        #[arg(long)]
+        procs: Option<String>,
+        /// Include non-authorized windows too
+        #[arg(long)]
+        all: bool,
+        /// Optional title substring that wakes the watcher when any monitored window title matches (repeatable)
+        #[arg(long = "wake-title")]
+        wake_titles: Vec<String>,
+        /// Do not run observe_workspace diff automatically on wake
+        #[arg(long)]
+        no_observe: bool,
+        /// Max wall-clock wait in ms (default 12000)
+        #[arg(long, default_value_t = 12000)]
+        max_wait_ms: u64,
+        /// Optional inactivity guard in ms
         #[arg(long)]
         idle_wake_ms: Option<u64>,
         /// Print raw JSON instead of concise summary
@@ -1142,6 +1179,7 @@ fn main() -> Result<()> {
             reflex_matches,
             reflex_sets,
             reflex_invokes,
+            rules,
             max_wait_ms,
             min_wait_ms,
             post_match_ms,
@@ -1165,6 +1203,9 @@ fn main() -> Result<()> {
             }
 
             let mut reflex_rules = Vec::new();
+            for spec in rules {
+                reflex_rules.push(parse_watch_rule_spec(spec)?);
+            }
             if !reflex_matches.is_empty() {
                 let mut r_actions = Vec::new();
                 for sv in reflex_sets {
@@ -1186,6 +1227,8 @@ fn main() -> Result<()> {
                     match_contains: reflex_matches.clone(),
                     actions: r_actions,
                     stop_after: true,
+                    cooldown_ms: 0,
+                    max_triggers: 0,
                 });
             }
 
@@ -1212,50 +1255,51 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 let res: WatchResult = serde_json::from_value(val)?;
-                let fp = res.last_ocr_fast_path.as_deref().unwrap_or("");
-                let idle_tag = if res.idle_timed_out { " idle_timeout=true" } else { "" };
-                println!(
-                    "WATCH matched={}{} pat={:?} reflex={:?} total={:.2}ms (act={:.2}ms cap={:.2}ms ocr={:.2}ms runs={} polls={} [{}])",
-                    res.matched,
-                    idle_tag,
-                    res.matched_pattern,
-                    res.reflex_triggered,
-                    res.elapsed_us as f64 / 1000.0,
-                    res.actions_us as f64 / 1000.0,
-                    res.total_cap_us as f64 / 1000.0,
-                    res.total_ocr_us as f64 / 1000.0,
-                    res.ocr_runs,
-                    res.frames_polled,
-                    fp,
-                );
-                for a in &res.initial_actions {
-                    println!(
-                        "  [init {}] {} ok={} ({:.2}ms) {}",
-                        a.index,
-                        a.action,
-                        a.ok,
-                        a.elapsed_us as f64 / 1000.0,
-                        a.note.as_deref().unwrap_or("")
-                    );
-                }
-                for a in &res.reflex_actions {
-                    println!(
-                        "  [REFLEX {}] {} ok={} ({:.2}ms) {}",
-                        a.index,
-                        a.action,
-                        a.ok,
-                        a.elapsed_us as f64 / 1000.0,
-                        a.note.as_deref().unwrap_or("")
-                    );
-                }
-                if res.accumulated_diff_lines.is_empty() {
-                    println!("WATCH DIFF (no new lines)");
-                } else {
-                    println!("WATCH DIFF (+{} lines):", res.accumulated_diff_lines.len());
-                    for ln in &res.accumulated_diff_lines {
-                        println!("+ {ln}");
-                    }
-                }
+                print!("{}", format_watch_text(&res));
+            }
+        }
+        Command::WatchWorkspace {
+            pids,
+            titles,
+            procs,
+            all,
+            wake_titles,
+            no_observe,
+            max_wait_ms,
+            idle_wake_ms,
+            json: as_json,
+        } => {
+            let parse_csv = |opt: &Option<String>| -> Vec<String> {
+                opt.as_ref()
+                    .map(|s| {
+                        s.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let parsed_pids: Vec<u32> = parse_csv(pids)
+                .into_iter()
+                .filter_map(|p| p.parse::<u32>().ok())
+                .collect();
+            let req = WorkspaceWatchRequest {
+                pids: parsed_pids,
+                title_patterns: parse_csv(titles),
+                process_names: parse_csv(procs),
+                authorized_only: !*all,
+                wake_on_title_contains: wake_titles.clone(),
+                observe_on_wake: !*no_observe,
+                max_wait_ms: *max_wait_ms,
+                idle_wake_ms: *idle_wake_ms,
+                ..Default::default()
+            };
+            let val = call_daemon_or_local(&cli, "watch_workspace", serde_json::to_value(&req)?)?;
+            if *as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let res: WorkspaceWatchResult = serde_json::from_value(val)?;
+                print!("{}", format_workspace_watch_text(&res));
             }
         }
         Command::Workspace {
@@ -1580,4 +1624,116 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Parses a compact CLI `--rule` specification:
+/// `<name>[:continue[:<cooldown_ms>]]:<pat1>|<pat2>=><act1>;;<act2>`
+/// where each action is `@ref=text` (UiaSetValue), `@ref` (UiaInvoke), `key:<chord>`, or `sleep:<ms>`.
+fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
+    let (lhs, rhs) = spec
+        .split_once("=>")
+        .ok_or_else(|| anyhow!("--rule expects '<name>[:continue[:<cooldown_ms>]]:<pats>=><acts>', got '{spec}'"))?;
+    let (name_raw, rest) = lhs
+        .split_once(':')
+        .ok_or_else(|| anyhow!("--rule missing ':' between rule name and patterns in '{spec}'"))?;
+    let name = name_raw.trim();
+    if name.is_empty() {
+        return Err(anyhow!("--rule name cannot be empty in '{spec}'"));
+    }
+
+    let mut stop_after = true;
+    let mut cooldown_ms = 0u64;
+    let pats_str = if let Some(after_cont) = rest.strip_prefix("continue:") {
+        stop_after = false;
+        if let Some((maybe_ms, after_ms)) = after_cont.split_once(':') {
+            if let Ok(ms) = maybe_ms.trim().parse::<u64>() {
+                cooldown_ms = ms;
+                after_ms
+            } else {
+                after_cont
+            }
+        } else {
+            after_cont
+        }
+    } else {
+        rest
+    };
+
+    let match_contains: Vec<String> = pats_str
+        .split('|')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if match_contains.is_empty() {
+        return Err(anyhow!("--rule '{name}' has no match patterns"));
+    }
+
+    let mut actions = Vec::new();
+    for raw_act in rhs.split(";;") {
+        let act = raw_act.trim();
+        if act.is_empty() {
+            continue;
+        }
+        if let Some(keys) = act.strip_prefix("key:") {
+            actions.push(Action::PressKey {
+                keys: keys.trim().to_string(),
+                repeat: 1,
+            });
+        } else if let Some(ms_str) = act.strip_prefix("sleep:") {
+            let ms: u64 = ms_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid sleep ms in --rule '{name}': '{act}'"))?;
+            actions.push(Action::Sleep { ms });
+        } else if let Some((ref_id, val)) = act.split_once('=') {
+            actions.push(Action::UiaSetValue {
+                ref_id: ref_id.trim().to_string(),
+                value: val.to_string(),
+            });
+        } else if act.starts_with('@') {
+            actions.push(Action::UiaInvoke {
+                ref_id: act.to_string(),
+            });
+        } else {
+            return Err(anyhow!(
+                "Unsupported action '{act}' in --rule '{name}' (use @ref=val, @ref, key:<chord>, or sleep:<ms>)"
+            ));
+        }
+    }
+    if actions.is_empty() {
+        return Err(anyhow!("--rule '{name}' must specify at least one action after '=>'"));
+    }
+
+    Ok(WatchReflexRule {
+        name: name.to_string(),
+        match_contains,
+        actions,
+        stop_after,
+        cooldown_ms,
+        max_triggers: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stopping_and_continuous_watch_rule_specs() {
+        let stop_rule = parse_watch_rule_spec("abort:Error|Fatal=>@e18=cancel;log;;@e19")
+            .expect("parse stop rule");
+        assert_eq!(stop_rule.name, "abort");
+        assert!(stop_rule.stop_after);
+        assert_eq!(stop_rule.cooldown_ms, 0);
+        assert_eq!(stop_rule.match_contains, vec!["Error", "Fatal"]);
+        assert_eq!(stop_rule.actions.len(), 2);
+
+        let cont_rule = parse_watch_rule_spec("refresh:continue:1500:Ready=>key:Enter;;sleep:50")
+            .expect("parse continuous rule");
+        assert_eq!(cont_rule.name, "refresh");
+        assert!(!cont_rule.stop_after);
+        assert_eq!(cont_rule.cooldown_ms, 1500);
+        assert_eq!(cont_rule.match_contains, vec!["Ready"]);
+        assert_eq!(cont_rule.actions.len(), 2);
+    }
 }

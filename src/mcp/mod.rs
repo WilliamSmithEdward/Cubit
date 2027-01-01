@@ -2,8 +2,8 @@ use crate::engine::CubitEngine;
 use crate::ipc::dispatch_rpc;
 use crate::script::ScriptResult;
 use crate::types::{
-    BurstCaptureResult, FlightRecorderDump, ObserveResult, StepResult, WorkspaceObserveResult,
-    WorkspaceStepResult,
+    BurstCaptureResult, FlightRecorderDump, ObserveResult, StepResult, WatchResult,
+    WorkspaceObserveResult, WorkspaceStepResult, WorkspaceWatchEvent, WorkspaceWatchResult,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -158,6 +158,20 @@ fn execute_mcp_tool(engine: &CubitEngine, tool: &str, args: Value) -> Value {
         "step_workspace" => match dispatch_rpc(engine, "step_workspace", args) {
             Ok(v) => match serde_json::from_value::<WorkspaceStepResult>(v) {
                 Ok(ws) => format_workspace_step_mcp(&ws),
+                Err(e) => mcp_error(&e.to_string()),
+            },
+            Err(e) => mcp_error(&e.to_string()),
+        },
+        "watch" => match dispatch_rpc(engine, "watch", args) {
+            Ok(v) => match serde_json::from_value::<WatchResult>(v) {
+                Ok(res) => format_watch_mcp(&res),
+                Err(e) => mcp_error(&e.to_string()),
+            },
+            Err(e) => mcp_error(&e.to_string()),
+        },
+        "watch_workspace" => match dispatch_rpc(engine, "watch_workspace", args) {
+            Ok(v) => match serde_json::from_value::<WorkspaceWatchResult>(v) {
+                Ok(res) => format_workspace_watch_mcp(&res),
                 Err(e) => mcp_error(&e.to_string()),
             },
             Err(e) => mcp_error(&e.to_string()),
@@ -600,6 +614,161 @@ fn format_workspace_step_mcp(step: &WorkspaceStepResult) -> Value {
     json!({ "content": content })
 }
 
+pub fn format_watch_text(res: &WatchResult) -> String {
+    let fp = res.last_ocr_fast_path.as_deref().unwrap_or("");
+    let idle_tag = if res.idle_timed_out { " idle_timeout=true" } else { "" };
+    let mut s = format!(
+        "WATCH matched={}{} pat={:?} reflex={:?} total={:.2}ms (act={:.2}ms cap={:.2}ms ocr={:.2}ms runs={} polls={} [{}])\n",
+        res.matched,
+        idle_tag,
+        res.matched_pattern,
+        res.reflex_triggered,
+        res.elapsed_us as f64 / 1000.0,
+        res.actions_us as f64 / 1000.0,
+        res.total_cap_us as f64 / 1000.0,
+        res.total_ocr_us as f64 / 1000.0,
+        res.ocr_runs,
+        res.frames_polled,
+        fp,
+    );
+    for a in &res.initial_actions {
+        s.push_str(&format!(
+            "  [init {}] {} ok={} ({:.2}ms) {}\n",
+            a.index,
+            a.action,
+            a.ok,
+            a.elapsed_us as f64 / 1000.0,
+            a.note.as_deref().unwrap_or("")
+        ));
+    }
+    for ev in &res.reflex_history {
+        s.push_str(&format!(
+            "  [REFLEX @{}ms rule={} stopped={}] matched=\"{}\"\n",
+            ev.at_ms, ev.rule_name, ev.stopped, ev.matched_line
+        ));
+        for a in &ev.actions {
+            s.push_str(&format!(
+                "    [{}] {} ok={} ({:.2}ms) {}\n",
+                a.index,
+                a.action,
+                a.ok,
+                a.elapsed_us as f64 / 1000.0,
+                a.note.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    if res.accumulated_diff_lines.is_empty() {
+        s.push_str("WATCH DIFF (no new lines)\n");
+    } else {
+        s.push_str(&format!("WATCH DIFF (+{} lines):\n", res.accumulated_diff_lines.len()));
+        for ln in &res.accumulated_diff_lines {
+            s.push_str(&format!("+ {ln}\n"));
+        }
+    }
+    s
+}
+
+fn format_watch_mcp(res: &WatchResult) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": format_watch_text(res)
+        }]
+    })
+}
+
+pub fn format_workspace_watch_text(res: &WorkspaceWatchResult) -> String {
+    let idle_tag = if res.idle_timed_out { " idle_timeout=true" } else { "" };
+    let mut s = format!(
+        "WATCH_WORKSPACE matched={}{} reason={:?} events={} total={:.2}ms (act={:.2}ms polls={})\n",
+        res.matched,
+        idle_tag,
+        res.trigger_reason,
+        res.events.len(),
+        res.elapsed_us as f64 / 1000.0,
+        res.actions_us as f64 / 1000.0,
+        res.polls
+    );
+    for a in &res.initial_actions {
+        s.push_str(&format!(
+            "  [init {}] {} ok={} ({:.2}ms) {}\n",
+            a.index,
+            a.action,
+            a.ok,
+            a.elapsed_us as f64 / 1000.0,
+            a.note.as_deref().unwrap_or("")
+        ));
+    }
+    for ev in &res.events {
+        match ev {
+            WorkspaceWatchEvent::WindowOpened {
+                hwnd,
+                pid,
+                process_name,
+                title,
+                rect,
+            } => s.push_str(&format!(
+                "  * [OPENED] 0x{:X} pid={} [{}] \"{}\" ({},{} {}x{})\n",
+                hwnd, pid, process_name, title, rect.x, rect.y, rect.width, rect.height
+            )),
+            WorkspaceWatchEvent::WindowClosed {
+                hwnd,
+                pid,
+                process_name,
+                title,
+            } => s.push_str(&format!(
+                "  * [CLOSED] 0x{:X} pid={} [{}] \"{}\"\n",
+                hwnd, pid, process_name, title
+            )),
+            WorkspaceWatchEvent::TitleChanged {
+                hwnd,
+                pid,
+                old_title,
+                new_title,
+            } => s.push_str(&format!(
+                "  * [TITLE] 0x{:X} pid={} \"{}\" -> \"{}\"\n",
+                hwnd, pid, old_title, new_title
+            )),
+            WorkspaceWatchEvent::WindowHung {
+                hwnd,
+                pid,
+                process_name,
+                title,
+            } => s.push_str(&format!(
+                "  * [HUNG] 0x{:X} pid={} [{}] \"{}\"\n",
+                hwnd, pid, process_name, title
+            )),
+            WorkspaceWatchEvent::ProcessExited {
+                pid,
+                process_name,
+                status,
+            } => s.push_str(&format!(
+                "  * [EXITED] pid={} [{}] {}\n",
+                pid, process_name, status
+            )),
+        }
+    }
+    if let Some(obs) = &res.observation {
+        s.push_str(&format_workspace_text(obs));
+    }
+    s
+}
+
+fn format_workspace_watch_mcp(res: &WorkspaceWatchResult) -> Value {
+    let mut content = vec![json!({
+        "type": "text",
+        "text": format_workspace_watch_text(res)
+    })];
+    if let Some(sheet) = res.observation.as_ref().and_then(|o| o.contact_sheet.as_ref()) {
+        content.push(json!({
+            "type": "image",
+            "data": sheet.base64,
+            "mimeType": sheet.mime_type
+        }));
+    }
+    json!({ "content": content })
+}
+
 fn format_script_mcp(res: &ScriptResult) -> Value {
     let mut text = format!(
         "SCRIPT ok={} steps={} elapsed={:.2}ms error={:?}\n",
@@ -878,7 +1047,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "watch",
-            "description": "Condition-gated local Rust watcher with optional initial_actions and sub-15ms local reflex_rules: monitors ROI changes at <0.1ms DXGI idle cost, runs differential strip OCR only on dirty frames, executes emergency reflexes immediately without an LLM round-trip, and wakes the agent once any wake_on_contains pattern appears in newly rendered lines.",
+            "description": "Condition-gated local Rust watcher with optional initial_actions, inactivity guard (idle_wake_ms), and multi-rule sub-15ms local reflex_rules (supporting both stopping and continuous stop_after=false reflexes with cooldown_ms and max_triggers): monitors ROI changes with zero-alloc DXGI ROI hashing, runs differential strip OCR only on changed frames, executes local reflexes without an LLM round-trip, and wakes once any wake_on_contains pattern appears.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -888,11 +1057,40 @@ fn tool_definitions() -> Value {
                     "ocr_crop_norm": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "initial_actions": { "type": "array", "items": { "type": "object" } },
                     "wake_on_contains": { "type": "array", "items": { "type": "string" } },
-                    "reflex_rules": { "type": "array", "items": { "type": "object" } },
+                    "reflex_rules": {
+                        "type": "array",
+                        "description": "Ordered reflex rules: { name, match_contains, actions, stop_after (default true), cooldown_ms (default 0), max_triggers (default 0) }",
+                        "items": { "type": "object" }
+                    },
                     "max_wait_ms": { "type": "integer", "default": 12000 },
                     "poll_interval_ms": { "type": "integer", "default": 25 },
                     "min_wait_ms": { "type": "integer", "default": 0 },
-                    "post_match_ms": { "type": "integer", "default": 45 }
+                    "post_match_ms": { "type": "integer", "default": 45 },
+                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms after min_wait_ms" }
+                }
+            }
+        },
+        {
+            "name": "watch_workspace",
+            "description": "Multi-process causal workspace watcher: monitors all matching / authorized OS processes and windows simultaneously for newly spawned modal dialogs/popups, window closures, title matches, UI message-pump hangs (COM/RPC deadlocks), or process exits/crashes; optionally stamps the Flight Recorder and returns a unified observe_workspace diff with @e1..@eN refs on wake.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pids": { "type": "array", "items": { "type": "integer" } },
+                    "process_names": { "type": "array", "items": { "type": "string" } },
+                    "title_patterns": { "type": "array", "items": { "type": "string" } },
+                    "authorized_only": { "type": "boolean", "default": true },
+                    "initial_actions": { "type": "array", "items": { "type": "object" } },
+                    "wake_on_new_window": { "type": "boolean", "default": true },
+                    "wake_on_window_close": { "type": "boolean", "default": true },
+                    "wake_on_hang": { "type": "boolean", "default": true },
+                    "wake_on_process_exit": { "type": "boolean", "default": true },
+                    "wake_on_title_contains": { "type": "array", "items": { "type": "string" } },
+                    "bookmark_flight_recorder": { "type": "boolean", "default": true },
+                    "observe_on_wake": { "type": "boolean", "default": true },
+                    "max_wait_ms": { "type": "integer", "default": 12000 },
+                    "poll_interval_ms": { "type": "integer", "default": 40 },
+                    "idle_wake_ms": { "type": "integer" }
                 }
             }
         },

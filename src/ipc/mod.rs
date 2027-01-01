@@ -8,7 +8,7 @@ use crate::script::ScriptRequest;
 use crate::types::{
     Action, BurstCaptureOptions, FlightRecorderOptions, GuardrailsConfig, ObserveOptions,
     ObserveTarget, Point, StepRequest, WaitCondition, WatchRequest, WorkspaceObserveOptions,
-    WorkspaceStepRequest,
+    WorkspaceStepRequest, WorkspaceWatchRequest,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,14 @@ pub fn dispatch_rpc(engine: &CubitEngine, method: &str, params: Value) -> Result
         "watch" => {
             let req: WatchRequest = serde_json::from_value(params)?;
             Ok(serde_json::to_value(engine.watch(&req)?)?)
+        }
+        "watch_workspace" => {
+            let req: WorkspaceWatchRequest = if params.is_null() {
+                WorkspaceWatchRequest::default()
+            } else {
+                serde_json::from_value(params)?
+            };
+            Ok(serde_json::to_value(engine.watch_workspace(&req)?)?)
         }
         "list_monitors" => Ok(serde_json::to_value(engine.list_monitors())?),
         "list_windows" => Ok(json!({
