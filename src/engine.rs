@@ -3315,6 +3315,18 @@ impl CubitEngine {
             }
         }
 
+        // Subscribe to event-driven UIA_ValueValuePropertyId notifications BEFORE initial_actions
+        // so even immediate responses wake in < 1ms with 0% idle polling CPU.
+        let value_sub = self
+            .uia
+            .subscribe_value_changed(
+                if is_ref { Some(src.to_string()) } else { None },
+                target_hwnd,
+                if is_ref { None } else { Some(src.to_string()) },
+                250,
+            )
+            .ok();
+
         let t_act = Instant::now();
         let initial_actions = if req.initial_actions.is_empty() {
             Vec::new()
@@ -3367,7 +3379,14 @@ impl CubitEngine {
         let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
         let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
         let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
-        let fast_path = Some("uia_value".to_string());
+        let fast_path = Some(
+            if value_sub.is_some() {
+                "uia_value_event"
+            } else {
+                "uia_value"
+            }
+            .to_string(),
+        );
 
         while Instant::now() < deadline {
             frames_polled += 1;
@@ -3544,10 +3563,21 @@ impl CubitEngine {
             if rem_deadline.is_zero() {
                 break;
             }
-            let poll_dur = Duration::from_millis(poll_ms);
-            let spent = poll_t0.elapsed();
-            if spent < poll_dur {
-                precise_sleep((poll_dur - spent).min(rem_deadline));
+            if let Some(ref sub) = value_sub {
+                let mut wait_cap = rem_deadline.min(Duration::from_millis(250));
+                if watch_start.elapsed() < min_wait {
+                    wait_cap = wait_cap.min(min_wait.saturating_sub(watch_start.elapsed()));
+                } else if let Some(idle_dur) = idle_wake_dur {
+                    let rem_idle = idle_dur.saturating_sub(last_new_line_at.elapsed());
+                    wait_cap = wait_cap.min(rem_idle.max(Duration::from_millis(5)));
+                }
+                let _ = sub.wait_timeout(wait_cap);
+            } else {
+                let poll_dur = Duration::from_millis(poll_ms);
+                let spent = poll_t0.elapsed();
+                if spent < poll_dur {
+                    precise_sleep((poll_dur - spent).min(rem_deadline));
+                }
             }
         }
 
@@ -3588,6 +3618,15 @@ impl CubitEngine {
         }
 
         let is_ref = src.starts_with("@e");
+        let value_sub = self
+            .uia
+            .subscribe_value_changed(
+                if is_ref { Some(src.to_string()) } else { None },
+                target_hwnd,
+                if is_ref { None } else { Some(src.to_string()) },
+                200,
+            )
+            .ok();
         let read_hash = || -> Option<u64> {
             let val = if is_ref {
                 self.uia
@@ -3636,7 +3675,23 @@ impl CubitEngine {
             } else if elapsed >= first_wait {
                 return (true, false, None, elapsed_us(t0));
             }
-            precise_sleep(poll_interval);
+            if let Some(ref sub) = value_sub {
+                let rem_max = max_wait.saturating_sub(t0.elapsed());
+                let next_boundary = if observed_change {
+                    let rem_quiet = quiet_ms.saturating_sub(last_change_at.elapsed());
+                    let rem_min = min_settle.saturating_sub(t0.elapsed());
+                    rem_quiet.max(rem_min)
+                } else {
+                    first_wait.saturating_sub(t0.elapsed())
+                };
+                let wait_dur = next_boundary
+                    .min(rem_max)
+                    .min(Duration::from_millis(30))
+                    .max(Duration::from_millis(2));
+                let _ = sub.wait_timeout(wait_dur);
+            } else {
+                precise_sleep(poll_interval);
+            }
         }
     }
 
