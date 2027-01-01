@@ -1000,6 +1000,11 @@ pub struct WatchRequest {
     /// Small trailing coalesce window after a wake match to capture immediate companion lines (default 45ms).
     #[serde(default = "default_watch_post_match_ms")]
     pub post_match_ms: u64,
+    /// Optional inactivity guard in ms: once `min_wait_ms` has elapsed, if this many ms pass with
+    /// zero new OCR lines appearing, return early with `idle_timed_out = true` instead of waiting
+    /// until `max_wait_ms`.
+    #[serde(default)]
+    pub idle_wake_ms: Option<u64>,
 }
 
 fn default_watch_max_wait_ms() -> u64 {
@@ -1026,6 +1031,7 @@ impl Default for WatchRequest {
             poll_interval_ms: default_watch_poll_ms(),
             min_wait_ms: 0,
             post_match_ms: default_watch_post_match_ms(),
+            idle_wake_ms: None,
         }
     }
 }
@@ -1033,6 +1039,8 @@ impl Default for WatchRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchResult {
     pub matched: bool,
+    #[serde(default)]
+    pub idle_timed_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_pattern: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

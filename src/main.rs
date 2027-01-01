@@ -279,6 +279,9 @@ enum Command {
         /// Trailing coalesce ms after a wake match to catch companion lines (default 45)
         #[arg(long, default_value_t = 45)]
         post_match_ms: u64,
+        /// Optional inactivity guard in ms: return early if no new OCR lines arrive for this long after min_wait_ms
+        #[arg(long)]
+        idle_wake_ms: Option<u64>,
         /// Print raw JSON instead of concise summary
         #[arg(long)]
         json: bool,
@@ -1142,6 +1145,7 @@ fn main() -> Result<()> {
             max_wait_ms,
             min_wait_ms,
             post_match_ms,
+            idle_wake_ms,
             json: as_json,
         } => {
             let mut initial_actions = Vec::new();
@@ -1200,6 +1204,7 @@ fn main() -> Result<()> {
                 poll_interval_ms: 25,
                 min_wait_ms: *min_wait_ms,
                 post_match_ms: *post_match_ms,
+                idle_wake_ms: *idle_wake_ms,
             };
 
             let val = call_daemon_or_local(&cli, "watch", serde_json::to_value(&req)?)?;
@@ -1208,9 +1213,11 @@ fn main() -> Result<()> {
             } else {
                 let res: WatchResult = serde_json::from_value(val)?;
                 let fp = res.last_ocr_fast_path.as_deref().unwrap_or("");
+                let idle_tag = if res.idle_timed_out { " idle_timeout=true" } else { "" };
                 println!(
-                    "WATCH matched={} pat={:?} reflex={:?} total={:.2}ms (act={:.2}ms cap={:.2}ms ocr={:.2}ms runs={} polls={} [{}])",
+                    "WATCH matched={}{} pat={:?} reflex={:?} total={:.2}ms (act={:.2}ms cap={:.2}ms ocr={:.2}ms runs={} polls={} [{}])",
                     res.matched,
+                    idle_tag,
                     res.matched_pattern,
                     res.reflex_triggered,
                     res.elapsed_us as f64 / 1000.0,
