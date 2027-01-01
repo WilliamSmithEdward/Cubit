@@ -27,6 +27,7 @@ struct FlightState {
     dropped_frames: u64,
     started_at_ms: u64,
     region: Rect,
+    last_roi_hash: Option<u64>,
 }
 
 /// Retroactive pre-failure Flight Recorder ring buffer.
@@ -50,6 +51,7 @@ impl FlightRecorder {
                 dropped_frames: 0,
                 started_at_ms: 0,
                 region: virtual_desktop_rect(),
+                last_roi_hash: None,
             })),
             worker: Mutex::new(None),
         }
@@ -84,6 +86,7 @@ impl FlightRecorder {
             st.dropped_frames = 0;
             st.started_at_ms = now_unix_ms();
             st.region = region;
+            st.last_roi_hash = capture.poll_dxgi_roi_hash(region);
         }
 
         // Record an immediate baseline frame so even instant failures have a "before" frame.
@@ -96,13 +99,40 @@ impl FlightRecorder {
             .name("cubit-flight-rec".into())
             .spawn(move || {
                 let mut last_cap = Instant::now();
+                let interval = Duration::from_millis(interval_ms);
                 while run_flag.load(Ordering::Acquire) {
-                    let sleep_ms = interval_ms.min(80);
-                    let poll = capture.poll_change(Some(region), sleep_ms as u32);
+                    // Sleep OUTSIDE any CaptureEngine/DXGI lock in responsive <=20ms slices so
+                    // stop() returns promptly and foreground observe/step/watch calls are never
+                    // blocked on a long AcquireNextFrame timeout held by the recorder thread!
+                    let elapsed = last_cap.elapsed();
+                    if elapsed < interval {
+                        let rem = interval.saturating_sub(elapsed);
+                        thread::sleep(rem.min(Duration::from_millis(20)));
+                        continue;
+                    }
                     if !run_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if poll.changed && last_cap.elapsed() >= Duration::from_millis(interval_ms) {
+
+                    // Non-blocking zero-allocation ROI hash (~0.5ms mutex hold) avoids stealing
+                    // DXGI dirty-rect wait notifications from foreground watchers AND skips
+                    // full-frame readback + downscale when the region pixels are unchanged.
+                    let changed = if let Some(cur_hash) = capture.poll_dxgi_roi_hash(region) {
+                        let mut st = state_ref.lock();
+                        if st.last_roi_hash == Some(cur_hash) {
+                            false
+                        } else {
+                            st.last_roi_hash = Some(cur_hash);
+                            true
+                        }
+                    } else {
+                        capture.poll_change(Some(region), 0).changed
+                    };
+
+                    if !run_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if changed {
                         if let Ok(frame) = capture.capture_rect(region) {
                             let fg = get_foreground_window()
                                 .map(|w| format!("0x{:X} \"{}\"", w.hwnd, w.title))
@@ -119,11 +149,9 @@ impl FlightRecorder {
                                 fg,
                                 recent_ev,
                             );
-                            last_cap = Instant::now();
                         }
-                    } else if !poll.changed {
-                        thread::sleep(Duration::from_millis(20));
                     }
+                    last_cap = Instant::now();
                 }
             })
             .ok();
@@ -163,6 +191,9 @@ impl FlightRecorder {
     ) {
         let region = region_override.unwrap_or_else(|| self.state.lock().region);
         if let Ok(frame) = capture.capture_rect(region) {
+            if let Some(h) = capture.poll_dxgi_roi_hash(region) {
+                self.state.lock().last_roi_hash = Some(h);
+            }
             let fg = get_foreground_window()
                 .map(|w| format!("0x{:X} \"{}\"", w.hwnd, w.title))
                 .unwrap_or_default();

@@ -3824,7 +3824,26 @@ pub fn run_interaction_fuzz_puzzle(
                     .sum();
                 phases.modal_recovery_us += modal_us;
                 if !res.ok {
-                    return Err(anyhow!("Tier 15 gauntlet script failed: {:?}", res.error));
+                    let trace_tail: Vec<String> = res
+                        .trace
+                        .iter()
+                        .rev()
+                        .take(12)
+                        .rev()
+                        .map(|t| {
+                            format!(
+                                "{}({}:{:?})",
+                                t.label,
+                                if t.ok { "ok" } else { "ERR" },
+                                t.detail
+                            )
+                        })
+                        .collect();
+                    return Err(anyhow!(
+                        "Tier 15 gauntlet script failed: {:?} | trace_tail=[{}]",
+                        res.error,
+                        trace_tail.join(" -> ")
+                    ));
                 }
                 notes.push(format!(
                     "Interrupts={}, bystander_touches={}, row={}, proto={}, slider={}",

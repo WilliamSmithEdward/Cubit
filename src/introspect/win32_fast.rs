@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuStringW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HMENU, IsChild, IsWindow, IsWindowVisible, MF_BYPOSITION,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_COMMAND, WM_GETTEXT, WM_HSCROLL,
-    WM_SETTEXT, WS_EX_TRANSPARENT,
+    WM_SETTEXT, WS_CLIPSIBLINGS, WS_EX_TRANSPARENT,
 };
 use windows::core::w;
 
@@ -85,11 +85,10 @@ fn is_opaque_overlay_surface_slice(cls: &[u16], control_type: &str, style: u32, 
     if is_composited_shell_slice(cls) {
         return true;
     }
-    // Custom opaque panes (such as native overlay containers) with WS_CLIPSIBLINGS or WebView host class
+    // Generic opaque custom child surfaces that clip lower-Z siblings (`WS_CLIPSIBLINGS`)
+    // or host embedded WebView surfaces (non-descendant check in caller preserves containers).
     control_type == "Custom"
-        && (starts_with_u16_ascii(cls, b"Xlide")
-            || starts_with_u16_ascii(cls, b"WebView")
-            || starts_with_u16_ascii(cls, b"CubitOverlay"))
+        && ((style & WS_CLIPSIBLINGS.0) != 0 || starts_with_u16_ascii(cls, b"WebView"))
 }
 
 #[derive(Debug, Clone)]

@@ -589,10 +589,14 @@ fn exec_block(
                 let cap = (*max_iters).clamp(1, 200);
                 let mut satisfied = false;
                 let mut last_body_err: Option<String> = None;
-                for iter in 0..cap {
+                let mut effective_iters = 0u32;
+                let mut interrupt_retries = 0u32;
+                let max_interrupt_retries = 4u32;
+                while effective_iters < cap {
                     if Instant::now() >= ctx.deadline {
                         return Err(anyhow!("Script repeat_until exceeded watchdog timeout"));
                     }
+                    let _ = check_and_handle_interrupts(engine, depth, ctx)?;
                     if eval_condition(engine, until) {
                         satisfied = true;
                         ctx.trace.push(ScriptTraceEntry {
@@ -600,11 +604,13 @@ fn exec_block(
                             label: "repeat_until".into(),
                             ok: true,
                             elapsed_us: elapsed_us(t0),
-                            detail: Some(format!("satisfied after {iter} iterations")),
+                            detail: Some(format!("satisfied after {effective_iters} iterations")),
                         });
                         break;
                     }
-                    if let Err(e) = exec_block(engine, body, depth + 1, ctx) {
+                    let interrupts_before = ctx.interrupts_handled;
+                    let body_res = exec_block(engine, body, depth + 1, ctx);
+                    if let Err(e) = body_res {
                         let msg = e.to_string();
                         let fatal_safety = msg.contains("USER_TAKEOVER_DETECTED")
                             || msg.contains("kill-switch")
@@ -615,7 +621,15 @@ fn exec_block(
                             return Err(e);
                         }
                         last_body_err = Some(msg);
-                        let _ = check_and_handle_interrupts(engine, depth, ctx)?;
+                    }
+                    let _ = check_and_handle_interrupts(engine, depth, ctx)?;
+                    // Do not penalize iteration budget when an async OS interrupt hijacked the body.
+                    if ctx.interrupts_handled > interrupts_before
+                        && interrupt_retries < max_interrupt_retries
+                    {
+                        interrupt_retries += 1;
+                    } else {
+                        effective_iters += 1;
                     }
                     if *delay_ms > 0 {
                         precise_sleep(Duration::from_millis(*delay_ms));
@@ -628,16 +642,25 @@ fn exec_block(
                         label: "repeat_until".into(),
                         ok: true,
                         elapsed_us: elapsed_us(t0),
-                        detail: Some(format!("satisfied after {cap} iterations")),
+                        detail: Some(format!("satisfied after {effective_iters} iterations")),
                     });
                 }
                 if !satisfied {
-                    return Err(anyhow!(
-                        "repeat_until not satisfied within {cap} iterations{}",
+                    let cond_summary = summarize_condition(until);
+                    let err_msg = format!(
+                        "repeat_until ({cond_summary}) not satisfied within {cap} iterations{}",
                         last_body_err
                             .map(|e| format!(" (last body error: {e})"))
                             .unwrap_or_default()
-                    ));
+                    );
+                    ctx.trace.push(ScriptTraceEntry {
+                        depth,
+                        label: "repeat_until".into(),
+                        ok: false,
+                        elapsed_us: elapsed_us(t0),
+                        detail: Some(err_msg.clone()),
+                    });
+                    return Err(anyhow!(err_msg));
                 }
             }
             ScriptStep::Checkpoint {
@@ -662,4 +685,49 @@ fn exec_block(
         }
     }
     Ok(())
+}
+
+fn summarize_condition(cond: &ScriptCondition) -> String {
+    match cond {
+        ScriptCondition::WindowFocused {
+            hwnd,
+            title_contains,
+            pid,
+        } => format!(
+            "window_focused(hwnd={hwnd:?}, title={title_contains:?}, pid={pid:?})"
+        ),
+        ScriptCondition::WindowExists {
+            title_contains,
+            process_name,
+            pid,
+        } => format!(
+            "window_exists(title={title_contains:?}, proc={process_name:?}, pid={pid:?})"
+        ),
+        ScriptCondition::WindowMinimized { hwnd } => format!("window_minimized(0x{hwnd:X})"),
+        ScriptCondition::WindowResponsive { hwnd, .. } => {
+            format!("window_responsive(0x{hwnd:X})")
+        }
+        ScriptCondition::ElementExists { selector } => format!(
+            "element_exists(type={:?}, name={:?}, contains={:?})",
+            selector.control_type, selector.name_exact, selector.name_contains
+        ),
+        ScriptCondition::ElementState {
+            selector,
+            expected_toggle,
+            expected_value_contains,
+            expected_value_exact,
+            expected_value_int,
+            ..
+        } => format!(
+            "element_state(type={:?}, name={:?}, toggle={expected_toggle:?}, val_contains={expected_value_contains:?}, val_exact={expected_value_exact:?}, val_int={expected_value_int:?})",
+            selector.control_type, selector.name_exact
+        ),
+        ScriptCondition::PixelMatches { x, y, r, g, b, .. } => {
+            format!("pixel_matches({x},{y} #{r:02X}{g:02X}{b:02X})")
+        }
+        ScriptCondition::OcrContains { text, .. } => format!("ocr_contains(\"{text}\")"),
+        ScriptCondition::All { conditions } => format!("all({})", conditions.len()),
+        ScriptCondition::Any { conditions } => format!("any({})", conditions.len()),
+        ScriptCondition::Not { inner } => format!("not({})", summarize_condition(inner)),
+    }
 }
