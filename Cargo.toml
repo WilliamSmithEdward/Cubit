@@ -1,6 +1,6 @@
 [package]
 name = "cubit"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Ultra-low-latency Windows screen introspection and input automation engine for AI agents"
 license = "MIT"

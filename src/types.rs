@@ -1099,6 +1099,11 @@ pub struct WatchRequest {
     /// firing stale queued commands after an urgent event arrived between turns).
     #[serde(default)]
     pub skip_actions_on_backlog_wake: bool,
+    /// When true, lines containing the submitted text of `initial_actions` (e.g., terminal echo
+    /// lines like `Prompt> cmd`) are excluded when counting `post_wake_on_contains` matches so
+    /// `post_wake_count` matches actual responses 1-to-1.
+    #[serde(default)]
+    pub post_wake_ignore_echo: bool,
     /// Highest-priority local reflex rules (e.g., emergency flee/cancel) evaluated before `wake_on_contains`.
     #[serde(default)]
     pub reflex_rules: Vec<WatchReflexRule>,
@@ -1154,6 +1159,7 @@ impl Default for WatchRequest {
             post_wake_urgent_on_contains: Vec::new(),
             post_wake_count: default_watch_post_wake_count(),
             skip_actions_on_backlog_wake: false,
+            post_wake_ignore_echo: false,
             reflex_rules: Vec::new(),
             max_wait_ms: default_watch_max_wait_ms(),
             poll_interval_ms: default_watch_poll_ms(),

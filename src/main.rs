@@ -312,6 +312,9 @@ enum Command {
         /// Skip executing initial actions if inter-turn backlog already matches a --wake pattern
         #[arg(long = "skip-actions-on-backlog-wake")]
         skip_actions_on_backlog_wake: bool,
+        /// Exclude echoed initial-action text lines when counting --post-wake matches
+        #[arg(long = "post-wake-ignore-echo")]
+        post_wake_ignore_echo: bool,
         /// Reusable JSON file providing default watch rules/wakes/options (merged with inline flags)
         #[arg(long = "rules-file")]
         rules_file: Option<PathBuf>,
@@ -1378,6 +1381,7 @@ fn main() -> Result<()> {
             post_wake_urgent_patterns,
             post_wake_count,
             skip_actions_on_backlog_wake,
+            post_wake_ignore_echo,
             rules_file,
             reflex_matches,
             reflex_sets,
@@ -1484,6 +1488,8 @@ fn main() -> Result<()> {
                 post_wake_count: post_wake_count.or(file_cfg.post_wake_count).unwrap_or(1),
                 skip_actions_on_backlog_wake: *skip_actions_on_backlog_wake
                     || file_cfg.skip_actions_on_backlog_wake.unwrap_or(false),
+                post_wake_ignore_echo: *post_wake_ignore_echo
+                    || file_cfg.post_wake_ignore_echo.unwrap_or(false),
                 reflex_rules,
                 max_wait_ms: max_wait_ms.or(file_cfg.max_wait_ms).unwrap_or(12000),
                 poll_interval_ms: 25,
@@ -2254,6 +2260,7 @@ mod tests {
             "--post-wake-count",
             "3",
             "--skip-actions-on-backlog-wake",
+            "--post-wake-ignore-echo",
             "--rules-file",
             "preset.json",
         ])
@@ -2264,6 +2271,7 @@ mod tests {
                 post_wake_urgent_patterns,
                 post_wake_count,
                 skip_actions_on_backlog_wake,
+                post_wake_ignore_echo,
                 rules_file,
                 max_wait_ms,
                 ..
@@ -2272,6 +2280,7 @@ mod tests {
                 assert_eq!(post_wake_urgent_patterns, vec!["ERROR:"]);
                 assert_eq!(post_wake_count, Some(3));
                 assert!(skip_actions_on_backlog_wake);
+                assert!(post_wake_ignore_echo);
                 assert_eq!(rules_file.as_deref(), Some(std::path::Path::new("preset.json")));
                 assert_eq!(max_wait_ms, None);
             }
@@ -2286,6 +2295,7 @@ mod tests {
                 "post_wake_urgent": ["ERROR:"],
                 "post_wake_count": 2,
                 "skip_actions_on_backlog_wake": true,
+                "post_wake_ignore_echo": true,
                 "rules": ["cd:continue:ready=>App.Input+=go"],
                 "rule_suppress": ["cd:10000:paused"],
                 "rule_unsuppress": ["cd:resumed"],
@@ -2300,6 +2310,7 @@ mod tests {
         assert_eq!(parsed.post_wake_urgent, vec!["ERROR:"]);
         assert_eq!(parsed.post_wake_count, Some(2));
         assert_eq!(parsed.skip_actions_on_backlog_wake, Some(true));
+        assert_eq!(parsed.post_wake_ignore_echo, Some(true));
         assert_eq!(parsed.rules, vec!["cd:continue:ready=>App.Input+=go"]);
         assert_eq!(parsed.rule_suppress, vec!["cd:10000:paused"]);
         assert_eq!(parsed.rule_unsuppress, vec!["cd:resumed"]);
@@ -2323,6 +2334,8 @@ struct WatchRulesFile {
     post_wake_count: Option<u32>,
     #[serde(default)]
     skip_actions_on_backlog_wake: Option<bool>,
+    #[serde(default)]
+    post_wake_ignore_echo: Option<bool>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]
