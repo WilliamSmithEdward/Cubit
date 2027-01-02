@@ -24,3 +24,13 @@ windows-core crate. CodeQL Rust runs in build-mode: none on ubuntu-24.04
 without compiling Windows proc-macros, so extraction emits a diagnostic warning
 for w!() invocations while still analyzing all surrounding Rust code.
 """
+
+[[notice]]
+tool = "CodeQL"
+id = "rust/diagnostics/extraction-warnings"
+contains = "macro expansion failed for 's'"
+reason = """
+windows_core::s!() is the compile-time ANSI literal companion proc-macro to
+w!() from the windows-core crate. CodeQL Rust runs in build-mode: none on
+ubuntu-24.04 without compiling Windows proc-macros.
+"""
