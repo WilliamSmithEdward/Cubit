@@ -1079,14 +1079,26 @@ pub struct WatchRequest {
     #[serde(default)]
     pub wake_on_contains: Vec<String>,
     /// Case-insensitive substrings that ONLY wake on newly appeared lines arriving *after*
-    /// `initial_actions` complete (never on pre-action inter-turn backlog). Inter-turn backlog
-    /// is still returned in `accumulated_diff_lines` and `wake_on_contains` still wakes on it.
+    /// `initial_actions` complete (never on pre-action inter-turn backlog when `initial_actions`
+    /// is non-empty). Inter-turn backlog is still returned in `accumulated_diff_lines` and
+    /// `wake_on_contains` still wakes on it.
     #[serde(default)]
     pub post_wake_on_contains: Vec<String>,
+    /// Case-insensitive substrings that wake immediately on match #1 (ignoring `post_wake_count`),
+    /// evaluated only on post-action lines when `initial_actions` is non-empty (or on inter-turn
+    /// backlog when `initial_actions` is empty). Ideal for post-action error or interrupt lines.
+    #[serde(default)]
+    pub post_wake_urgent_on_contains: Vec<String>,
     /// Number of post-action line matches required for `post_wake_on_contains` to wake
-    /// (default 1; 0 is treated as 1). Urgent `wake_on_contains` always wakes on match #1.
+    /// (default 1; 0 is treated as 1). Urgent `wake_on_contains` and
+    /// `post_wake_urgent_on_contains` always wake on match #1.
     #[serde(default = "default_watch_post_wake_count")]
     pub post_wake_count: u32,
+    /// When true, if inter-turn backlog already matches a `wake_on_contains` pattern before
+    /// `initial_actions` run, return immediately without executing `initial_actions` (prevents
+    /// firing stale queued commands after an urgent event arrived between turns).
+    #[serde(default)]
+    pub skip_actions_on_backlog_wake: bool,
     /// Highest-priority local reflex rules (e.g., emergency flee/cancel) evaluated before `wake_on_contains`.
     #[serde(default)]
     pub reflex_rules: Vec<WatchReflexRule>,
@@ -1139,7 +1151,9 @@ impl Default for WatchRequest {
             initial_actions: Vec::new(),
             wake_on_contains: Vec::new(),
             post_wake_on_contains: Vec::new(),
+            post_wake_urgent_on_contains: Vec::new(),
             post_wake_count: default_watch_post_wake_count(),
+            skip_actions_on_backlog_wake: false,
             reflex_rules: Vec::new(),
             max_wait_ms: default_watch_max_wait_ms(),
             poll_interval_ms: default_watch_poll_ms(),

@@ -303,9 +303,15 @@ enum Command {
         /// Case-insensitive substring that ONLY wakes on lines arriving *after* initial actions complete (repeatable)
         #[arg(long = "post-wake")]
         post_wake_patterns: Vec<String>,
+        /// Case-insensitive substring that wakes immediately on match #1 (ignoring --post-wake-count) on post-action lines (repeatable)
+        #[arg(long = "post-wake-any")]
+        post_wake_urgent_patterns: Vec<String>,
         /// Number of post-action line matches required for --post-wake to wake (default 1)
         #[arg(long = "post-wake-count")]
         post_wake_count: Option<u32>,
+        /// Skip executing initial actions if inter-turn backlog already matches a --wake pattern
+        #[arg(long = "skip-actions-on-backlog-wake")]
+        skip_actions_on_backlog_wake: bool,
         /// Reusable JSON file providing default watch rules/wakes/options (merged with inline flags)
         #[arg(long = "rules-file")]
         rules_file: Option<PathBuf>,
@@ -1369,7 +1375,9 @@ fn main() -> Result<()> {
             invoke_refs,
             wake_patterns,
             post_wake_patterns,
+            post_wake_urgent_patterns,
             post_wake_count,
+            skip_actions_on_backlog_wake,
             rules_file,
             reflex_matches,
             reflex_sets,
@@ -1418,6 +1426,8 @@ fn main() -> Result<()> {
             merged_wake.extend(wake_patterns.iter().cloned());
             let mut merged_post_wake = file_cfg.post_wake;
             merged_post_wake.extend(post_wake_patterns.iter().cloned());
+            let mut merged_post_wake_urgent = file_cfg.post_wake_urgent;
+            merged_post_wake_urgent.extend(post_wake_urgent_patterns.iter().cloned());
             let mut merged_rules = file_cfg.rules;
             merged_rules.extend(rules.iter().cloned());
             let mut merged_suppress = file_cfg.rule_suppress;
@@ -1470,7 +1480,10 @@ fn main() -> Result<()> {
                 initial_actions,
                 wake_on_contains: merged_wake,
                 post_wake_on_contains: merged_post_wake,
+                post_wake_urgent_on_contains: merged_post_wake_urgent,
                 post_wake_count: post_wake_count.or(file_cfg.post_wake_count).unwrap_or(1),
+                skip_actions_on_backlog_wake: *skip_actions_on_backlog_wake
+                    || file_cfg.skip_actions_on_backlog_wake.unwrap_or(false),
                 reflex_rules,
                 max_wait_ms: max_wait_ms.or(file_cfg.max_wait_ms).unwrap_or(12000),
                 poll_interval_ms: 25,
@@ -2236,22 +2249,29 @@ mod tests {
             "watch",
             "--post-wake",
             "Prompt>",
+            "--post-wake-any",
+            "ERROR:",
             "--post-wake-count",
             "3",
+            "--skip-actions-on-backlog-wake",
             "--rules-file",
             "preset.json",
         ])
-        .expect("parse watch --post-wake --post-wake-count --rules-file");
+        .expect("parse watch --post-wake --post-wake-any --post-wake-count --rules-file");
         match cli.cmd {
             Command::Watch {
                 post_wake_patterns,
+                post_wake_urgent_patterns,
                 post_wake_count,
+                skip_actions_on_backlog_wake,
                 rules_file,
                 max_wait_ms,
                 ..
             } => {
                 assert_eq!(post_wake_patterns, vec!["Prompt>"]);
+                assert_eq!(post_wake_urgent_patterns, vec!["ERROR:"]);
                 assert_eq!(post_wake_count, Some(3));
+                assert!(skip_actions_on_backlog_wake);
                 assert_eq!(rules_file.as_deref(), Some(std::path::Path::new("preset.json")));
                 assert_eq!(max_wait_ms, None);
             }
@@ -2263,7 +2283,9 @@ mod tests {
                 "uia_value": "App.Output",
                 "wake": ["URGENT"],
                 "post_wake": ["Prompt>"],
+                "post_wake_urgent": ["ERROR:"],
                 "post_wake_count": 2,
+                "skip_actions_on_backlog_wake": true,
                 "rules": ["cd:continue:ready=>App.Input+=go"],
                 "rule_suppress": ["cd:10000:paused"],
                 "rule_unsuppress": ["cd:resumed"],
@@ -2275,7 +2297,9 @@ mod tests {
         assert_eq!(parsed.uia_value.as_deref(), Some("App.Output"));
         assert_eq!(parsed.wake, vec!["URGENT"]);
         assert_eq!(parsed.post_wake, vec!["Prompt>"]);
+        assert_eq!(parsed.post_wake_urgent, vec!["ERROR:"]);
         assert_eq!(parsed.post_wake_count, Some(2));
+        assert_eq!(parsed.skip_actions_on_backlog_wake, Some(true));
         assert_eq!(parsed.rules, vec!["cd:continue:ready=>App.Input+=go"]);
         assert_eq!(parsed.rule_suppress, vec!["cd:10000:paused"]);
         assert_eq!(parsed.rule_unsuppress, vec!["cd:resumed"]);
@@ -2294,7 +2318,11 @@ struct WatchRulesFile {
     #[serde(default)]
     post_wake: Vec<String>,
     #[serde(default)]
+    post_wake_urgent: Vec<String>,
+    #[serde(default)]
     post_wake_count: Option<u32>,
+    #[serde(default)]
+    skip_actions_on_backlog_wake: Option<bool>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]

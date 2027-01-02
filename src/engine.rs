@@ -2956,6 +2956,12 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
+        let post_wake_urgent_needles: Vec<(String, String)> = req
+            .post_wake_urgent_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
         let post_wake_target = req.post_wake_count.max(1);
         let mut post_wake_hits: u32 = 0;
         let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
@@ -3217,6 +3223,7 @@ impl CubitEngine {
                         &reflex_compiled,
                         &eligible_rules,
                         &wake_needles,
+                        &post_wake_urgent_needles,
                         &post_wake_needles,
                         &mut post_wake_hits,
                         post_wake_target,
@@ -3440,6 +3447,12 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
+        let post_wake_urgent_needles: Vec<(String, String)> = req
+            .post_wake_urgent_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
         let post_wake_target = req.post_wake_count.max(1);
         let mut post_wake_hits: u32 = 0;
 
@@ -3476,20 +3489,28 @@ impl CubitEngine {
                     .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
                 if !backlog.is_empty() {
                     accumulated_diff_lines.extend(backlog.iter().cloned());
-                    let backlog_wake = backlog.iter().find_map(|line| {
-                        let low = line.to_ascii_lowercase();
-                        wake_needles.iter().find_map(|(orig, needle)| {
-                            low.contains(needle.as_str()).then(|| orig.clone())
-                        })
-                    });
-                    if let Some(matched_pat) = backlog_wake {
+                    if let Some(matched_pat) = evaluate_backlog_wakes(
+                        &backlog,
+                        &wake_needles,
+                        &post_wake_urgent_needles,
+                        &post_wake_needles,
+                        &mut post_wake_hits,
+                        post_wake_target,
+                        req.initial_actions.is_empty(),
+                    ) {
                         let t_act = Instant::now();
-                        let initial_actions = if req.initial_actions.is_empty() {
+                        let initial_actions = if req.initial_actions.is_empty()
+                            || req.skip_actions_on_backlog_wake
+                        {
                             Vec::new()
                         } else {
                             self.execute_actions_with_target(&req.initial_actions, Some(target_hwnd))
                         };
-                        let actions_us = elapsed_us(t_act);
+                        let actions_us = if initial_actions.is_empty() {
+                            0
+                        } else {
+                            elapsed_us(t_act)
+                        };
                         return Ok(WatchResult {
                             matched: true,
                             idle_timed_out: false,
@@ -3683,6 +3704,7 @@ impl CubitEngine {
                     &reflex_compiled,
                     &eligible_rules,
                     &wake_needles,
+                    &post_wake_urgent_needles,
                     &post_wake_needles,
                     &mut post_wake_hits,
                     post_wake_target,
@@ -5293,6 +5315,56 @@ fn is_reflex_suppressed(state: Option<Option<Instant>>, now: Instant) -> bool {
     }
 }
 
+/// Evaluate inter-turn backlog lines before the main watch loop starts.
+/// Always checks `wake_needles`. When `eval_post_wakes` is true (i.e., `initial_actions` is empty
+/// so there is no pre-action vs. post-action boundary to guard), also evaluates
+/// `post_wake_urgent_needles` (immediate wake on match #1) and counts `post_wake_needles` into
+/// `post_wake_hits` so follow-up watches do not time out waiting for lines that already arrived.
+fn evaluate_backlog_wakes(
+    backlog: &[String],
+    wake_needles: &[(String, String)],
+    post_wake_urgent_needles: &[(String, String)],
+    post_wake_needles: &[(String, String)],
+    post_wake_hits: &mut u32,
+    post_wake_target: u32,
+    eval_post_wakes: bool,
+) -> Option<String> {
+    if backlog.is_empty() {
+        return None;
+    }
+    let backlog_low: Vec<String> = backlog.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    for (orig, needle) in wake_needles {
+        if backlog_low.iter().any(|ln| ln.contains(needle.as_str())) {
+            return Some(orig.clone());
+        }
+    }
+
+    if eval_post_wakes {
+        for (orig, needle) in post_wake_urgent_needles {
+            if backlog_low.iter().any(|ln| ln.contains(needle.as_str())) {
+                return Some(orig.clone());
+            }
+        }
+        if !post_wake_needles.is_empty() {
+            let target = post_wake_target.max(1);
+            for ln in &backlog_low {
+                if let Some((orig_pat, _)) = post_wake_needles
+                    .iter()
+                    .find(|(_, low_pat)| ln.contains(low_pat.as_str()))
+                {
+                    *post_wake_hits = post_wake_hits.saturating_add(1);
+                    if *post_wake_hits >= target {
+                        return Some(orig_pat.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn decide_watch_frame(
     fresh: &[String],
     fresh_low: &[String],
@@ -5300,6 +5372,7 @@ fn decide_watch_frame(
     compiled: &[(usize, Vec<String>, Vec<String>)],
     eligible: &[bool],
     wake_needles: &[(String, String)],
+    post_wake_urgent_needles: &[(String, String)],
     post_wake_needles: &[(String, String)],
     post_wake_hits: &mut u32,
     post_wake_target: u32,
@@ -5330,8 +5403,18 @@ fn decide_watch_frame(
         }
     }
 
-    // Priority 2b: Post-action counted wake patterns (only evaluated on post-action frames,
-    // never on inter-turn backlog). Counts each matching newly appeared line until target is met.
+    // Priority 2a: Post-action immediate (uncounted) wake patterns (wakes on match #1,
+    // never evaluated on stale pre-action backlog when initial_actions is non-empty).
+    for (orig_pat, low_pat) in post_wake_urgent_needles {
+        if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
+            return WatchFrameDecision::Wake {
+                pattern: orig_pat.clone(),
+            };
+        }
+    }
+
+    // Priority 2b: Post-action counted wake patterns (counts each matching newly appeared line
+    // until target is met).
     if !post_wake_needles.is_empty() {
         let target = post_wake_target.max(1);
         for ln in fresh_low {
@@ -5594,6 +5677,7 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5619,6 +5703,7 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5642,6 +5727,7 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5652,6 +5738,7 @@ mod tests {
     #[test]
     fn post_wake_count_waits_for_n_matches_while_urgent_wake_preempts() {
         let post_wakes = vec![("Prompt>".to_string(), "prompt>".to_string())];
+        let post_urgent = vec![("BLOCKED:".to_string(), "blocked:".to_string())];
         let urgent_wakes = vec![("ALERT".to_string(), "alert".to_string())];
         let mut hits = 0u32;
 
@@ -5666,6 +5753,7 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
                 &mut hits,
                 3,
@@ -5685,6 +5773,7 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
                 &mut hits,
                 3,
@@ -5707,6 +5796,7 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
                 &mut hits2,
                 4,
@@ -5716,6 +5806,72 @@ mod tests {
             }
         );
         assert_eq!(hits2, 0);
+
+        // Post-action urgent wake preempts immediately on match #1 even when target > 1.
+        let f4 = vec!["BLOCKED: cannot proceed".to_string()];
+        let f4_low: Vec<String> = f4.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(
+                &f4,
+                &f4_low,
+                &[],
+                &[],
+                &[],
+                &urgent_wakes,
+                &post_urgent,
+                &post_wakes,
+                &mut hits2,
+                4,
+            ),
+            WatchFrameDecision::Wake {
+                pattern: "BLOCKED:".into(),
+            }
+        );
+        assert_eq!(hits2, 0);
+    }
+
+    #[test]
+    fn backlog_wakes_respect_initial_actions_boundary() {
+        let wake = vec![("URGENT".to_string(), "urgent".to_string())];
+        let post_urgent = vec![("BLOCKED:".to_string(), "blocked:".to_string())];
+        let post_counted = vec![("Prompt>".to_string(), "prompt>".to_string())];
+        let backlog = vec![
+            "Prompt> step 1".to_string(),
+            "BLOCKED: stale error".to_string(),
+            "Prompt> step 2".to_string(),
+        ];
+
+        // When initial_actions is non-empty (eval_post_wakes = false), post-wake patterns must NOT
+        // fire on stale backlog and post_wake_hits must remain 0.
+        let mut hits = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog, &wake, &post_urgent, &post_counted, &mut hits, 2, false),
+            None
+        );
+        assert_eq!(hits, 0);
+
+        // When initial_actions is empty (eval_post_wakes = true), post_wake_urgent fires immediately.
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog, &wake, &post_urgent, &post_counted, &mut hits, 2, true),
+            Some("BLOCKED:".to_string())
+        );
+
+        // When initial_actions is empty and no urgent pattern matches, counted post_wake accumulates
+        // backlog hits and wakes once target is reached.
+        let backlog_prompts = vec!["Prompt> a".to_string(), "Prompt> b".to_string()];
+        let mut hits2 = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog_prompts, &wake, &post_urgent, &post_counted, &mut hits2, 3, true),
+            None
+        );
+        assert_eq!(hits2, 2);
+
+        let mut hits3 = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog_prompts, &wake, &post_urgent, &post_counted, &mut hits3, 2, true),
+            Some("Prompt>".to_string())
+        );
+        assert_eq!(hits3, 2);
     }
 
     #[test]
