@@ -36,34 +36,34 @@ jobs:
 
       - name: Verify tag matches package version
         if: ${{ github.event_name != 'workflow_dispatch' }}
-        shell: pwsh
+        shell: bash
         run: |
-          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
-          $pkg = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          if ($tag -ne $pkg) {
-            Write-Error "Tag '$tag' does not match Cargo.toml version '$pkg'"
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG" != "$PKG" ]; then
+            echo "ERROR: tag '$TAG' does not match Cargo.toml version '$PKG'"
             exit 1
-          }
-          Write-Host "Version check passed: $pkg"
+          fi
+          echo "Version check passed: $PKG"
 
       - name: Build release binary
         run: cargo build --release --locked
 
       - name: Package Windows archive and checksums
-        shell: pwsh
+        shell: bash
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          $pkg = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $stage = "stage/cubit-$pkg-$env:ARCH"
-          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item target/release/cubit.exe "$stage/cubit.exe"
-          Copy-Item README.md "$stage/README.md"
-          if (Test-Path LICENSE) { Copy-Item LICENSE "$stage/LICENSE" }
-          $zip = "dist/cubit-$pkg-$env:ARCH.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  cubit-$pkg-$env:ARCH.zip" | Out-File -FilePath "dist/SHA256SUMS-$env:ARCH.txt" -Encoding ascii
+          PKG=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)
+          STAGE="stage/cubit-$PKG-$ARCH"
+          mkdir -p "$STAGE" dist
+          cp target/release/cubit.exe "$STAGE/cubit.exe"
+          cp README.md "$STAGE/README.md"
+          if [ -f LICENSE ]; then cp LICENSE "$STAGE/LICENSE"; fi
+          ZIP="dist/cubit-$PKG-$ARCH.zip"
+          (cd "$STAGE" && 7z a -tzip "../../$ZIP" .)
+          HASH=$(sha256sum "$ZIP" | awk '{print $1}')
+          echo "$HASH  cubit-$PKG-$ARCH.zip" > "dist/SHA256SUMS-$ARCH.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

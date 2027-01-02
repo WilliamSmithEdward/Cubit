@@ -1,3 +1,26 @@
-# Accepted static-analysis findings for scripts/security/security_report.py.
-# Every entry must include a written reason and match tool, rule, and path.
-# There are currently no accepted findings.
+# Accepted static-analysis findings and scan notices for
+# scripts/security/security_report.py. Every entry carries a written reason.
+
+[[finding]]
+tool = "Semgrep"
+rule = "rust.lang.security.current-exe.current-exe"
+where = [
+    { path = "src/fuzz_multiprocess.rs", line = "let exe = std::env::current_exe()?;" },
+    { path = "src/mystery_lab.rs", line = "let exe = std::env::current_exe()?;" },
+]
+reason = """
+Used solely inside local self-spawning fuzz/test harnesses to launch a child
+test-target process of the same binary. Never used for authentication,
+authorization, or security boundary decisions.
+"""
+
+[[notice]]
+tool = "CodeQL"
+id = "rust/diagnostics/extraction-warnings"
+contains = "macro expansion failed for 'w'"
+reason = """
+windows_core::w!() is a compile-time UTF-16 literal proc-macro from the
+windows-core crate. CodeQL Rust runs in build-mode: none on ubuntu-24.04
+without compiling Windows proc-macros, so extraction emits a diagnostic warning
+for w!() invocations while still analyzing all surrounding Rust code.
+"""

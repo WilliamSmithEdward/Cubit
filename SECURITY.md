@@ -62,8 +62,13 @@ A finding is fixed, or accepted with a written reason in
 the tool, rule, path, and for malware findings the file's SHA-256, so a changed
 file needs another review. An entry that no longer matches fails the report
 and must be removed. zizmor keeps its exceptions in `.github/zizmor.yml` or
-inline beside the line they excuse, each with its reason. There are currently
-no accepted findings.
+inline beside the line they excuse, each with its reason. Current accepted
+entries cover `std::env::current_exe()` in local self-spawning fuzz/test
+harnesses (`src/fuzz_multiprocess.rs`, `src/mystery_lab.rs`), CodeQL's
+`windows_core::w!()` proc-macro extraction warning under `build-mode: none`,
+and Semgrep's generic `rust.lang.security.unsafe-usage.unsafe-usage` audit
+note (excluded in `security.yml` because Win32/COM/DXGI FFI calls require
+`unsafe` blocks).
 
 ## Pinning and updates
 
