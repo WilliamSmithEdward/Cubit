@@ -11,7 +11,7 @@ These rules are the same in every WilliamSmithEdward repository.
   workflow button. They build, scan and assemble the release files exactly
   as a release would, and upload them as the `release-preview` artifact
   instead. Run one after changing anything on the release path:
-  `gh workflow run publish.yml --ref main`, then
+  `gh workflow run <file> --ref main`, then
   `gh run download <run-id> -n release-preview`.
 - **Do not create, publish, edit or delete a release or a `v*` tag** unless
   the owner asks for it. A `v*` tag cannot be moved or deleted once pushed.
