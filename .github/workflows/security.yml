@@ -18,13 +18,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  codeql-actions:
-    name: CodeQL (actions)
+  codeql:
+    name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
       security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,60 +36,24 @@ jobs:
 
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          languages: actions
+          languages: ${{ matrix.language }}
           build-mode: none
           config-file: ./.github/codeql/codeql-config.yml
 
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          category: /language:actions
+          category: /language:${{ matrix.language }}
           output: sarif
 
       - name: Name the SARIF after its scan
-        run: mv sarif/*.sarif codeql-actions.sarif
+        env:
+          LANGUAGE: ${{ matrix.language }}
+        run: mv sarif/*.sarif "codeql-$LANGUAGE.sarif"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sarif-codeql-actions
-          path: codeql-actions.sarif
-          if-no-files-found: error
-
-  codeql-rust:
-    name: CodeQL (rust)
-    runs-on: windows-2025
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: rust
-          build-mode: manual
-          config-file: ./.github/codeql/codeql-config.yml
-
-      - name: Build Rust crate for CodeQL
-        run: cargo check --all-targets --locked
-
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          category: /language:rust
-          output: sarif
-
-      - name: Name the SARIF after its scan
-        shell: pwsh
-        run: Move-Item -Path sarif/*.sarif -Destination codeql-rust.sarif -Force
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sarif-codeql-rust
-          path: codeql-rust.sarif
+          name: sarif-codeql-${{ matrix.language }}
+          path: codeql-${{ matrix.language }}.sarif
           if-no-files-found: error
 
   semgrep:
@@ -175,7 +143,7 @@ jobs:
 
   report:
     name: Security report
-    needs: [codeql-actions, codeql-rust, semgrep]
+    needs: [codeql, semgrep]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -213,7 +181,7 @@ jobs:
   security-passed:
     name: Security passed
     if: always()
-    needs: [codeql-actions, codeql-rust, semgrep, zizmor, dependencies, report]
+    needs: [codeql, semgrep, zizmor, dependencies, report]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
