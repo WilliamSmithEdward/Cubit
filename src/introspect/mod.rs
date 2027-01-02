@@ -2,6 +2,7 @@ pub mod events;
 pub mod forensics;
 pub mod ocr;
 pub mod uia;
+pub mod visual_controls;
 pub mod win32_fast;
 pub mod windows;
 

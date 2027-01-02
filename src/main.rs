@@ -147,6 +147,9 @@ enum Command {
         /// Return only new/changed lines for `--read-value` since last observation/watch
         #[arg(long = "read-value-diff")]
         read_value_diff: bool,
+        /// Detect unlabeled visual controls (icons, toolbar buttons, toggles) not covered by UIA/OCR
+        #[arg(long = "detect-icons")]
+        detect_icons: bool,
         /// Skip UIA tree extraction
         #[arg(long)]
         no_uia: bool,
@@ -255,6 +258,9 @@ enum Command {
         /// Return only new/changed lines for `--read-value` since last observation/watch
         #[arg(long = "read-value-diff")]
         read_value_diff: bool,
+        /// Detect unlabeled visual controls (icons, toolbar buttons, toggles) not covered by UIA/OCR
+        #[arg(long = "detect-icons")]
+        detect_icons: bool,
         /// Skip UIA tree extraction on observe
         #[arg(long)]
         no_uia: bool,
@@ -308,6 +314,13 @@ enum Command {
         /// where each action is `@ref=text`, `@ref`, `key:<chord>`, or `sleep:<ms>`
         #[arg(long = "rule")]
         rules: Vec<String>,
+        /// Stateful suppression for a named `--rule` (repeatable): `<rule_name>:<ms>:<pattern>`
+        /// (`ms=0` suppresses until `--rule-unsuppress` matches or watch ends)
+        #[arg(long = "rule-suppress")]
+        rule_suppresses: Vec<String>,
+        /// Clear stateful suppression for a named `--rule` (repeatable): `<rule_name>:<pattern>`
+        #[arg(long = "rule-unsuppress")]
+        rule_unsuppresses: Vec<String>,
         /// Snapshot current ROI right before initial actions instead of evaluating inter-turn backlog
         #[arg(long)]
         fresh: bool,
@@ -820,6 +833,7 @@ fn main() -> Result<()> {
             ocr_crop_norm,
             read_values,
             read_value_diff,
+            detect_icons,
             no_uia,
             no_image,
             json: as_json,
@@ -849,6 +863,7 @@ fn main() -> Result<()> {
                 ocr_diff: *ocr_diff,
                 uia_read_values: read_values.clone(),
                 uia_read_value_diff: *read_value_diff,
+                detect_visual_controls: *detect_icons,
                 capture_occluded_window: *occluded,
                 ..Default::default()
             };
@@ -910,6 +925,22 @@ fn main() -> Result<()> {
                         uv.elapsed_us as f64 / 1000.0,
                         uv.value
                     );
+                }
+                if !obs.visual_controls.is_empty() {
+                    println!("VISUAL_CONTROLS ({}):", obs.visual_controls.len());
+                    for vc in &obs.visual_controls {
+                        println!(
+                            "  {} [{}] ({},{} {}x{}) center=({},{})",
+                            vc.ref_id,
+                            vc.kind,
+                            vc.rect.x,
+                            vc.rect.y,
+                            vc.rect.width,
+                            vc.rect.height,
+                            vc.center.x,
+                            vc.center.y
+                        );
+                    }
                 }
                 if let Some(diff_txt) = &obs.ocr_diff_text {
                     print!("{diff_txt}");
@@ -1011,6 +1042,7 @@ fn main() -> Result<()> {
             min_settle_ms,
             read_values,
             read_value_diff,
+            detect_icons,
             no_uia,
             no_image,
             json: as_json,
@@ -1215,6 +1247,9 @@ fn main() -> Result<()> {
                 if *read_value_diff {
                     req.observe.uia_read_value_diff = true;
                 }
+                if *detect_icons {
+                    req.observe.detect_visual_controls = true;
+                }
                 if *no_uia {
                     req.observe.include_uia = false;
                 }
@@ -1328,6 +1363,8 @@ fn main() -> Result<()> {
             reflex_sets,
             reflex_invokes,
             rules,
+            rule_suppresses,
+            rule_unsuppresses,
             fresh,
             max_wait_ms,
             min_wait_ms,
@@ -1364,6 +1401,7 @@ fn main() -> Result<()> {
             for spec in rules {
                 reflex_rules.push(parse_watch_rule_spec(spec)?);
             }
+            apply_watch_rule_suppressions(&mut reflex_rules, rule_suppresses, rule_unsuppresses)?;
             if !reflex_matches.is_empty() {
                 let mut r_actions = Vec::new();
                 for sv in reflex_sets {
@@ -1388,6 +1426,7 @@ fn main() -> Result<()> {
                     stop_after: true,
                     cooldown_ms: 0,
                     max_triggers: 0,
+                    ..Default::default()
                 });
             }
 
@@ -1910,7 +1949,53 @@ fn parse_watch_rule_spec(spec: &str) -> Result<WatchReflexRule> {
         stop_after,
         cooldown_ms,
         max_triggers,
+        ..Default::default()
     })
+}
+
+fn apply_watch_rule_suppressions(
+    rules: &mut [WatchReflexRule],
+    suppresses: &[String],
+    unsuppresses: &[String],
+) -> Result<()> {
+    for spec in suppresses {
+        let (rule_name, rest) = spec.split_once(':').ok_or_else(|| {
+            anyhow!("--rule-suppress expects '<rule_name>:<ms>:<pattern>', got '{spec}'")
+        })?;
+        let (ms_str, pat) = rest.split_once(':').ok_or_else(|| {
+            anyhow!("--rule-suppress expects '<rule_name>:<ms>:<pattern>', got '{spec}'")
+        })?;
+        let ms: u64 = ms_str.trim().parse().map_err(|_| {
+            anyhow!("Invalid suppress ms in --rule-suppress '{spec}'")
+        })?;
+        let pat = pat.trim();
+        if pat.is_empty() {
+            return Err(anyhow!("Empty pattern in --rule-suppress '{spec}'"));
+        }
+        let rule = rules
+            .iter_mut()
+            .find(|r| r.name == rule_name.trim())
+            .ok_or_else(|| anyhow!("--rule-suppress references unknown rule '{rule_name}'"))?;
+        rule.suppress_on_contains.push(pat.to_string());
+        if ms > rule.suppress_ms {
+            rule.suppress_ms = ms;
+        }
+    }
+    for spec in unsuppresses {
+        let (rule_name, pat) = spec.split_once(':').ok_or_else(|| {
+            anyhow!("--rule-unsuppress expects '<rule_name>:<pattern>', got '{spec}'")
+        })?;
+        let pat = pat.trim();
+        if pat.is_empty() {
+            return Err(anyhow!("Empty pattern in --rule-unsuppress '{spec}'"));
+        }
+        let rule = rules
+            .iter_mut()
+            .find(|r| r.name == rule_name.trim())
+            .ok_or_else(|| anyhow!("--rule-unsuppress references unknown rule '{rule_name}'"))?;
+        rule.unsuppress_on_contains.push(pat.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2092,15 +2177,25 @@ mod tests {
             _ => panic!("expected Watch command"),
         }
 
-        let name_rule =
-            parse_watch_rule_spec("cd:continue:ready=>Command input+=go").expect("parse name rule");
-        assert!(!name_rule.stop_after);
-        match &name_rule.actions[0] {
+        let mut name_rules = vec![
+            parse_watch_rule_spec("cd:continue:ready=>Command input+=go").expect("parse name rule"),
+        ];
+        assert!(!name_rules[0].stop_after);
+        match &name_rules[0].actions[0] {
             Action::UiaSetValue { ref_id, value } => {
                 assert_eq!(ref_id, "Command input");
                 assert_eq!(value, "go\n");
             }
             other => panic!("expected name-based UiaSetValue, got {other:?}"),
         }
+        apply_watch_rule_suppressions(
+            &mut name_rules,
+            &["cd:15000:rate limited".to_string()],
+            &["cd:limit cleared".to_string()],
+        )
+        .expect("apply rule suppressions");
+        assert_eq!(name_rules[0].suppress_ms, 15000);
+        assert_eq!(name_rules[0].suppress_on_contains, vec!["rate limited"]);
+        assert_eq!(name_rules[0].unsuppress_on_contains, vec!["limit cleared"]);
     }
 }
