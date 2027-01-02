@@ -297,9 +297,18 @@ enum Command {
         /// Optional initial UiaInvoke action `<ref>` (repeatable)
         #[arg(long = "invoke")]
         invoke_refs: Vec<String>,
-        /// Case-insensitive substring on newly appeared OCR lines that wakes the caller (repeatable)
+        /// Case-insensitive substring on newly appeared lines (including inter-turn backlog) that wakes the caller (repeatable)
         #[arg(long = "wake")]
         wake_patterns: Vec<String>,
+        /// Case-insensitive substring that ONLY wakes on lines arriving *after* initial actions complete (repeatable)
+        #[arg(long = "post-wake")]
+        post_wake_patterns: Vec<String>,
+        /// Number of post-action line matches required for --post-wake to wake (default 1)
+        #[arg(long = "post-wake-count")]
+        post_wake_count: Option<u32>,
+        /// Reusable JSON file providing default watch rules/wakes/options (merged with inline flags)
+        #[arg(long = "rules-file")]
+        rules_file: Option<PathBuf>,
         /// Case-insensitive substring on newly appeared OCR lines that fires the local reflex (repeatable)
         #[arg(long = "reflex-match")]
         reflex_matches: Vec<String>,
@@ -325,14 +334,14 @@ enum Command {
         #[arg(long)]
         fresh: bool,
         /// Max wall-clock wait in ms (default 12000)
-        #[arg(long, default_value_t = 12000)]
-        max_wait_ms: u64,
+        #[arg(long)]
+        max_wait_ms: Option<u64>,
         /// Minimum ms after initial actions before evaluating wake/reflex rules (default 0)
-        #[arg(long, default_value_t = 0)]
-        min_wait_ms: u64,
+        #[arg(long)]
+        min_wait_ms: Option<u64>,
         /// Trailing coalesce ms after a wake match to catch companion lines (default 45)
-        #[arg(long, default_value_t = 45)]
-        post_match_ms: u64,
+        #[arg(long)]
+        post_match_ms: Option<u64>,
         /// Optional inactivity guard in ms: return early if no new OCR lines arrive for this long after min_wait_ms
         #[arg(long)]
         idle_wake_ms: Option<u64>,
@@ -1359,6 +1368,9 @@ fn main() -> Result<()> {
             set_line_values,
             invoke_refs,
             wake_patterns,
+            post_wake_patterns,
+            post_wake_count,
+            rules_file,
             reflex_matches,
             reflex_sets,
             reflex_invokes,
@@ -1372,6 +1384,11 @@ fn main() -> Result<()> {
             idle_wake_ms,
             json: as_json,
         } => {
+            let file_cfg = match rules_file {
+                Some(path) => load_watch_rules_file(path)?,
+                None => WatchRulesFile::default(),
+            };
+
             let mut initial_actions = Vec::new();
             for sv in set_values {
                 let (r, val) = sv
@@ -1397,11 +1414,22 @@ fn main() -> Result<()> {
                 });
             }
 
+            let mut merged_wake = file_cfg.wake;
+            merged_wake.extend(wake_patterns.iter().cloned());
+            let mut merged_post_wake = file_cfg.post_wake;
+            merged_post_wake.extend(post_wake_patterns.iter().cloned());
+            let mut merged_rules = file_cfg.rules;
+            merged_rules.extend(rules.iter().cloned());
+            let mut merged_suppress = file_cfg.rule_suppress;
+            merged_suppress.extend(rule_suppresses.iter().cloned());
+            let mut merged_unsuppress = file_cfg.rule_unsuppress;
+            merged_unsuppress.extend(rule_unsuppresses.iter().cloned());
+
             let mut reflex_rules = Vec::new();
-            for spec in rules {
+            for spec in &merged_rules {
                 reflex_rules.push(parse_watch_rule_spec(spec)?);
             }
-            apply_watch_rule_suppressions(&mut reflex_rules, rule_suppresses, rule_unsuppresses)?;
+            apply_watch_rule_suppressions(&mut reflex_rules, &merged_suppress, &merged_unsuppress)?;
             if !reflex_matches.is_empty() {
                 let mut r_actions = Vec::new();
                 for sv in reflex_sets {
@@ -1438,15 +1466,17 @@ fn main() -> Result<()> {
                     .as_deref()
                     .map(parse_norm_rect_csv)
                     .transpose()?,
-                uia_value_source: uia_value.clone(),
+                uia_value_source: uia_value.clone().or(file_cfg.uia_value),
                 initial_actions,
-                wake_on_contains: wake_patterns.clone(),
+                wake_on_contains: merged_wake,
+                post_wake_on_contains: merged_post_wake,
+                post_wake_count: post_wake_count.or(file_cfg.post_wake_count).unwrap_or(1),
                 reflex_rules,
-                max_wait_ms: *max_wait_ms,
+                max_wait_ms: max_wait_ms.or(file_cfg.max_wait_ms).unwrap_or(12000),
                 poll_interval_ms: 25,
-                min_wait_ms: *min_wait_ms,
-                post_match_ms: *post_match_ms,
-                idle_wake_ms: *idle_wake_ms,
+                min_wait_ms: min_wait_ms.or(file_cfg.min_wait_ms).unwrap_or(0),
+                post_match_ms: post_match_ms.or(file_cfg.post_match_ms).unwrap_or(45),
+                idle_wake_ms: (*idle_wake_ms).or(file_cfg.idle_wake_ms),
                 reset_baseline: *fresh,
             };
 
@@ -2198,4 +2228,93 @@ mod tests {
         assert_eq!(name_rules[0].suppress_on_contains, vec!["rate limited"]);
         assert_eq!(name_rules[0].unsuppress_on_contains, vec!["limit cleared"]);
     }
+
+    #[test]
+    fn parses_post_wake_count_and_watch_rules_file() {
+        let cli = Cli::try_parse_from([
+            "cubit",
+            "watch",
+            "--post-wake",
+            "Prompt>",
+            "--post-wake-count",
+            "3",
+            "--rules-file",
+            "preset.json",
+        ])
+        .expect("parse watch --post-wake --post-wake-count --rules-file");
+        match cli.cmd {
+            Command::Watch {
+                post_wake_patterns,
+                post_wake_count,
+                rules_file,
+                max_wait_ms,
+                ..
+            } => {
+                assert_eq!(post_wake_patterns, vec!["Prompt>"]);
+                assert_eq!(post_wake_count, Some(3));
+                assert_eq!(rules_file.as_deref(), Some(std::path::Path::new("preset.json")));
+                assert_eq!(max_wait_ms, None);
+            }
+            _ => panic!("expected Watch command"),
+        }
+
+        let parsed: WatchRulesFile = serde_json::from_str(
+            r#"{
+                "uia_value": "App.Output",
+                "wake": ["URGENT"],
+                "post_wake": ["Prompt>"],
+                "post_wake_count": 2,
+                "rules": ["cd:continue:ready=>App.Input+=go"],
+                "rule_suppress": ["cd:10000:paused"],
+                "rule_unsuppress": ["cd:resumed"],
+                "max_wait_ms": 20000,
+                "post_match_ms": 60
+            }"#,
+        )
+        .expect("parse WatchRulesFile JSON");
+        assert_eq!(parsed.uia_value.as_deref(), Some("App.Output"));
+        assert_eq!(parsed.wake, vec!["URGENT"]);
+        assert_eq!(parsed.post_wake, vec!["Prompt>"]);
+        assert_eq!(parsed.post_wake_count, Some(2));
+        assert_eq!(parsed.rules, vec!["cd:continue:ready=>App.Input+=go"]);
+        assert_eq!(parsed.rule_suppress, vec!["cd:10000:paused"]);
+        assert_eq!(parsed.rule_unsuppress, vec!["cd:resumed"]);
+        assert_eq!(parsed.max_wait_ms, Some(20000));
+        assert_eq!(parsed.post_match_ms, Some(60));
+    }
+}
+
+/// Reusable JSON profile for `cubit watch --rules-file <path>`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct WatchRulesFile {
+    #[serde(default)]
+    uia_value: Option<String>,
+    #[serde(default)]
+    wake: Vec<String>,
+    #[serde(default)]
+    post_wake: Vec<String>,
+    #[serde(default)]
+    post_wake_count: Option<u32>,
+    #[serde(default)]
+    rules: Vec<String>,
+    #[serde(default)]
+    rule_suppress: Vec<String>,
+    #[serde(default)]
+    rule_unsuppress: Vec<String>,
+    #[serde(default)]
+    max_wait_ms: Option<u64>,
+    #[serde(default)]
+    min_wait_ms: Option<u64>,
+    #[serde(default)]
+    post_match_ms: Option<u64>,
+    #[serde(default)]
+    idle_wake_ms: Option<u64>,
+}
+
+fn load_watch_rules_file(path: &std::path::Path) -> Result<WatchRulesFile> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow!("Failed to read --rules-file '{}': {e}", path.display()))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    serde_json::from_str::<WatchRulesFile>(trimmed)
+        .map_err(|e| anyhow!("Failed to parse --rules-file '{}' as JSON: {e}", path.display()))
 }

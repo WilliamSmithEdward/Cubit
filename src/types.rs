@@ -1078,6 +1078,15 @@ pub struct WatchRequest {
     /// Case-insensitive substrings against newly appeared OCR lines that wake the caller.
     #[serde(default)]
     pub wake_on_contains: Vec<String>,
+    /// Case-insensitive substrings that ONLY wake on newly appeared lines arriving *after*
+    /// `initial_actions` complete (never on pre-action inter-turn backlog). Inter-turn backlog
+    /// is still returned in `accumulated_diff_lines` and `wake_on_contains` still wakes on it.
+    #[serde(default)]
+    pub post_wake_on_contains: Vec<String>,
+    /// Number of post-action line matches required for `post_wake_on_contains` to wake
+    /// (default 1; 0 is treated as 1). Urgent `wake_on_contains` always wakes on match #1.
+    #[serde(default = "default_watch_post_wake_count")]
+    pub post_wake_count: u32,
     /// Highest-priority local reflex rules (e.g., emergency flee/cancel) evaluated before `wake_on_contains`.
     #[serde(default)]
     pub reflex_rules: Vec<WatchReflexRule>,
@@ -1115,6 +1124,10 @@ fn default_watch_post_match_ms() -> u64 {
     45
 }
 
+fn default_watch_post_wake_count() -> u32 {
+    1
+}
+
 impl Default for WatchRequest {
     fn default() -> Self {
         Self {
@@ -1125,6 +1138,8 @@ impl Default for WatchRequest {
             uia_value_source: None,
             initial_actions: Vec::new(),
             wake_on_contains: Vec::new(),
+            post_wake_on_contains: Vec::new(),
+            post_wake_count: default_watch_post_wake_count(),
             reflex_rules: Vec::new(),
             max_wait_ms: default_watch_max_wait_ms(),
             poll_interval_ms: default_watch_poll_ms(),
