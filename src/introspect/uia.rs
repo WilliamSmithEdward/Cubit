@@ -1106,6 +1106,7 @@ impl UiaWorkerState {
             .ok_or_else(|| anyhow!("read_value requires either ref_id or name_contains"))?;
 
         // Fast path: match against recent cached generations newest-first (~0.3ms, zero tree walk!).
+        // Matches either `automation_id` or `name` (case-insensitive), preferring exact matches.
         let find_matching_key = |gens: &VecDeque<(u64, HashMap<String, CachedRef>)>| -> Option<String> {
             let mut best: Option<(String, bool)> = None;
             for (_, map) in gens.iter().rev() {
@@ -1116,15 +1117,16 @@ impl UiaWorkerState {
                     if !v.node.patterns.iter().any(|p| p == "value") {
                         continue;
                     }
+                    let id_low = v.node.automation_id.to_ascii_lowercase();
                     let name_low = v.node.name.to_ascii_lowercase();
-                    if name_low.contains(&needle) {
-                        let exact = name_low == needle;
-                        if exact {
-                            return Some(k.clone());
-                        }
-                        if best.is_none() {
-                            best = Some((k.clone(), false));
-                        }
+                    if (!id_low.is_empty() && id_low == needle) || name_low == needle {
+                        return Some(k.clone());
+                    }
+                    if best.is_none()
+                        && ((!id_low.is_empty() && id_low.contains(&needle))
+                            || name_low.contains(&needle))
+                    {
+                        best = Some((k.clone(), false));
                     }
                 }
                 if best.is_some() {

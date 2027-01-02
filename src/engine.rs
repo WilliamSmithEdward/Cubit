@@ -3126,7 +3126,8 @@ impl CubitEngine {
                     ) {
                         WatchFrameDecision::StopReflex { rule_idx, line } => {
                             let rule = &req.reflex_rules[rule_idx];
-                            let reflex_actions = self.execute_actions(&rule.actions);
+                            let reflex_actions = self
+                                .execute_actions_with_target(&rule.actions, Some(target_hwnd));
                             reflex_fire_counts[rule_idx] += 1;
                             reflex_last_fired[rule_idx] = Some(Instant::now());
                             reflex_history.push(ReflexTriggerEvent {
@@ -3203,7 +3204,8 @@ impl CubitEngine {
                         WatchFrameDecision::ContinueReflexes(hits) => {
                             for (rule_idx, line) in hits {
                                 let rule = &req.reflex_rules[rule_idx];
-                                let reflex_actions = self.execute_actions(&rule.actions);
+                                let reflex_actions = self
+                                    .execute_actions_with_target(&rule.actions, Some(target_hwnd));
                                 reflex_fire_counts[rule_idx] += 1;
                                 reflex_last_fired[rule_idx] = Some(Instant::now());
                                 last_new_line_at = Instant::now();

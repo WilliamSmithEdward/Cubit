@@ -2091,5 +2091,16 @@ mod tests {
             }
             _ => panic!("expected Watch command"),
         }
+
+        let name_rule =
+            parse_watch_rule_spec("cd:continue:ready=>Command input+=go").expect("parse name rule");
+        assert!(!name_rule.stop_after);
+        match &name_rule.actions[0] {
+            Action::UiaSetValue { ref_id, value } => {
+                assert_eq!(ref_id, "Command input");
+                assert_eq!(value, "go\n");
+            }
+            other => panic!("expected name-based UiaSetValue, got {other:?}"),
+        }
     }
 }
