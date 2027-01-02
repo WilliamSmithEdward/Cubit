@@ -1,5 +1,13 @@
 # Cubit
 
+[![Latest release](https://img.shields.io/github/v/release/WilliamSmithEdward/Cubit)](https://github.com/WilliamSmithEdward/Cubit/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/WilliamSmithEdward/Cubit/total)](https://github.com/WilliamSmithEdward/Cubit/releases)
+[![CI](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/ci.yml)
+[![Security](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/security.yml)
+[![Malware scan](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/malware-scan.yml/badge.svg?branch=main)](https://github.com/WilliamSmithEdward/Cubit/actions/workflows/malware-scan.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/WilliamSmithEdward/Cubit/badge)](https://scorecard.dev/viewer/?uri=github.com/WilliamSmithEdward/Cubit)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/WilliamSmithEdward/Cubit/blob/main/LICENSE)
+
 Ultra-low-latency Windows screen introspection, scripted execution, and input automation engine in Rust, designed specifically for AI agents.
 
 ## Why Cubit
