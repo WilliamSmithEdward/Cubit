@@ -2920,6 +2920,125 @@ impl CubitEngine {
             }
         }
 
+        let wake_needles: Vec<(String, String)> = req
+            .wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_needles: Vec<(String, String)> = req
+            .post_wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_urgent_needles: Vec<(String, String)> = req
+            .post_wake_urgent_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_echo_needles: Vec<String> = if req.post_wake_ignore_echo {
+            collect_action_echo_needles(&req.initial_actions)
+        } else {
+            Vec::new()
+        };
+        let post_wake_target = req.post_wake_count.max(1);
+        let mut post_wake_hits: u32 = 0;
+        let mut accumulated_diff_lines: Vec<String> = Vec::new();
+
+        // Pre-action inter-turn backlog check for OCR watch (mirrors watch_uia_value parity):
+        // when we already have a cached OCR baseline and are not resetting baseline, inspect the
+        // live frame before executing `initial_actions` so urgent backlog wakes can abort stale
+        // queued actions when `skip_actions_on_backlog_wake` is set.
+        if !req.reset_baseline
+            && had_prior_baseline
+            && (!wake_needles.is_empty()
+                || (req.initial_actions.is_empty()
+                    && (!post_wake_needles.is_empty() || !post_wake_urgent_needles.is_empty())))
+        {
+            let t_cap = Instant::now();
+            let pre_frame_opt = if use_occluded {
+                self.capture
+                    .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
+                    .ok()
+                    .and_then(|_| {
+                        self.capture
+                            .extract_cached_occluded_frame(window_rect, eff_crop)
+                    })
+            } else {
+                self.capture
+                    .capture_rect(roi_screen.unwrap_or(window_rect))
+                    .ok()
+            };
+            total_cap_us += elapsed_us(t_cap);
+            if let Some(pf) = pre_frame_opt {
+                let t_ocr = Instant::now();
+                let prev_cache = self.last_ocr_cache.lock().get(&target_hwnd).cloned();
+                if let Ok((res, new_cache)) =
+                    recognize_frame_incremental(&pf, prev_cache.as_ref())
+                {
+                    total_ocr_us += elapsed_us(t_ocr);
+                    ocr_runs += 1;
+                    last_ocr_fast_path = res.fast_path.clone();
+                    let pre_lines: Vec<String> =
+                        res.lines.iter().map(|l| l.text.clone()).collect();
+                    self.last_ocr_cache.lock().insert(target_hwnd, new_cache);
+                    let (backlog, _) = extract_ocr_diff_lines(&cur_known_lines, &pre_lines);
+                    if !backlog.is_empty() {
+                        cur_known_lines = pre_lines;
+                        self.last_ocr_lines
+                            .lock()
+                            .insert(target_hwnd, cur_known_lines.clone());
+                        accumulated_diff_lines.extend(backlog.iter().cloned());
+                        if let Some(matched_pat) = evaluate_backlog_wakes(
+                            &backlog,
+                            &wake_needles,
+                            &post_wake_urgent_needles,
+                            &post_wake_needles,
+                            &mut post_wake_hits,
+                            post_wake_target,
+                            req.initial_actions.is_empty(),
+                        ) {
+                            let t_act = Instant::now();
+                            let initial_actions = if req.initial_actions.is_empty()
+                                || req.skip_actions_on_backlog_wake
+                            {
+                                Vec::new()
+                            } else {
+                                self.execute_actions_with_target(
+                                    &req.initial_actions,
+                                    Some(target_hwnd),
+                                )
+                            };
+                            let actions_us = if initial_actions.is_empty() {
+                                0
+                            } else {
+                                elapsed_us(t_act)
+                            };
+                            return Ok(WatchResult {
+                                matched: true,
+                                idle_timed_out: false,
+                                matched_pattern: Some(matched_pat),
+                                reflex_triggered: None,
+                                initial_actions,
+                                reflex_actions: Vec::new(),
+                                reflex_history: Vec::new(),
+                                elapsed_us: elapsed_us(total_start),
+                                actions_us,
+                                total_cap_us,
+                                total_ocr_us,
+                                ocr_runs,
+                                frames_polled: 1,
+                                accumulated_diff_lines,
+                                last_ocr_fast_path,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         let mut last_hash = if use_occluded {
             self.capture
                 .poll_window_occluded_hash(target_hwnd, window_rect, eff_crop)
@@ -2944,20 +3063,6 @@ impl CubitEngine {
         let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
         let post_match = Duration::from_millis(req.post_match_ms.min(500));
 
-        let wake_needles: Vec<(String, String)> = req
-            .wake_on_contains
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.clone(), s.to_ascii_lowercase()))
-            .collect();
-        let post_wake_needles: Vec<(String, String)> = req
-            .post_wake_on_contains
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| (s.clone(), s.to_ascii_lowercase()))
-            .collect();
-        let post_wake_target = req.post_wake_count.max(1);
-        let mut post_wake_hits: u32 = 0;
         let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
             .reflex_rules
             .iter()
@@ -2979,7 +3084,6 @@ impl CubitEngine {
             })
             .collect();
 
-        let mut accumulated_diff_lines: Vec<String> = Vec::new();
         // Zero-gap inter-turn backlog check: if we already have a cached OCR baseline from a prior
         // step/watch turn and are continuing to watch without initial actions (and not resetting
         // baseline), immediately inspect the current live frame so events that arrived during the
@@ -3217,7 +3321,9 @@ impl CubitEngine {
                         &reflex_compiled,
                         &eligible_rules,
                         &wake_needles,
+                        &post_wake_urgent_needles,
                         &post_wake_needles,
+                        &post_wake_echo_needles,
                         &mut post_wake_hits,
                         post_wake_target,
                     ) {
@@ -3440,6 +3546,17 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
+        let post_wake_urgent_needles: Vec<(String, String)> = req
+            .post_wake_urgent_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_echo_needles: Vec<String> = if req.post_wake_ignore_echo {
+            collect_action_echo_needles(&req.initial_actions)
+        } else {
+            Vec::new()
+        };
         let post_wake_target = req.post_wake_count.max(1);
         let mut post_wake_hits: u32 = 0;
 
@@ -3476,20 +3593,52 @@ impl CubitEngine {
                     .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
                 if !backlog.is_empty() {
                     accumulated_diff_lines.extend(backlog.iter().cloned());
-                    let backlog_wake = backlog.iter().find_map(|line| {
-                        let low = line.to_ascii_lowercase();
-                        wake_needles.iter().find_map(|(orig, needle)| {
-                            low.contains(needle.as_str()).then(|| orig.clone())
-                        })
-                    });
-                    if let Some(matched_pat) = backlog_wake {
+                    if let Some(matched_pat) = evaluate_backlog_wakes(
+                        &backlog,
+                        &wake_needles,
+                        &post_wake_urgent_needles,
+                        &post_wake_needles,
+                        &mut post_wake_hits,
+                        post_wake_target,
+                        req.initial_actions.is_empty(),
+                    ) {
                         let t_act = Instant::now();
-                        let initial_actions = if req.initial_actions.is_empty() {
+                        let initial_actions = if req.initial_actions.is_empty()
+                            || req.skip_actions_on_backlog_wake
+                        {
                             Vec::new()
                         } else {
                             self.execute_actions_with_target(&req.initial_actions, Some(target_hwnd))
                         };
-                        let actions_us = elapsed_us(t_act);
+                        let actions_us = if initial_actions.is_empty() {
+                            0
+                        } else {
+                            elapsed_us(t_act)
+                        };
+                        let post_match_backlog = Duration::from_millis(req.post_match_ms.min(500));
+                        if !initial_actions.is_empty() && !post_match_backlog.is_zero() {
+                            precise_sleep(post_match_backlog);
+                            if let Ok((h2, resolved_name2, raw_val2, us2)) = read_raw() {
+                                total_uia_us += us2;
+                                if h2 != last_hash {
+                                    node_name = resolved_name2;
+                                    uia_reads += 1;
+                                    let cur_lines2 = split_uia_value_lines(&raw_val2);
+                                    let diff2 = extract_exact_text_diff_lines(
+                                        &cur_known_lines,
+                                        &cur_lines2,
+                                    );
+                                    if !diff2.is_empty() {
+                                        cur_known_lines = cur_lines2;
+                                        self.last_uia_value_lines.lock().insert(
+                                            (target_hwnd, node_name.clone()),
+                                            cur_known_lines.clone(),
+                                        );
+                                        accumulated_diff_lines.extend(diff2);
+                                    }
+                                }
+                            }
+                        }
                         return Ok(WatchResult {
                             matched: true,
                             idle_timed_out: false,
@@ -3683,7 +3832,9 @@ impl CubitEngine {
                     &reflex_compiled,
                     &eligible_rules,
                     &wake_needles,
+                    &post_wake_urgent_needles,
                     &post_wake_needles,
+                    &post_wake_echo_needles,
                     &mut post_wake_hits,
                     post_wake_target,
                 ) {
@@ -5293,6 +5444,76 @@ fn is_reflex_suppressed(state: Option<Option<Instant>>, now: Instant) -> bool {
     }
 }
 
+/// Evaluate inter-turn backlog lines before the main watch loop starts.
+/// Always checks `wake_needles`. When `eval_post_wakes` is true (i.e., `initial_actions` is empty
+/// so there is no pre-action vs. post-action boundary to guard), also evaluates
+/// `post_wake_urgent_needles` (immediate wake on match #1) and counts `post_wake_needles` into
+/// `post_wake_hits` so follow-up watches do not time out waiting for lines that already arrived.
+fn evaluate_backlog_wakes(
+    backlog: &[String],
+    wake_needles: &[(String, String)],
+    post_wake_urgent_needles: &[(String, String)],
+    post_wake_needles: &[(String, String)],
+    post_wake_hits: &mut u32,
+    post_wake_target: u32,
+    eval_post_wakes: bool,
+) -> Option<String> {
+    if backlog.is_empty() {
+        return None;
+    }
+    let backlog_low: Vec<String> = backlog.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    for (orig, needle) in wake_needles {
+        if backlog_low.iter().any(|ln| ln.contains(needle.as_str())) {
+            return Some(orig.clone());
+        }
+    }
+
+    if eval_post_wakes {
+        for (orig, needle) in post_wake_urgent_needles {
+            if backlog_low.iter().any(|ln| ln.contains(needle.as_str())) {
+                return Some(orig.clone());
+            }
+        }
+        if !post_wake_needles.is_empty() {
+            let target = post_wake_target.max(1);
+            for ln in &backlog_low {
+                if let Some((orig_pat, _)) = post_wake_needles
+                    .iter()
+                    .find(|(_, low_pat)| ln.contains(low_pat.as_str()))
+                {
+                    *post_wake_hits = post_wake_hits.saturating_add(1);
+                    if *post_wake_hits >= target {
+                        return Some(orig_pat.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract non-empty lowercase text payloads from `initial_actions` (`UiaSetValue` / `TypeText`)
+/// so `post_wake_ignore_echo` can skip terminal echo lines containing the submitted command text.
+fn collect_action_echo_needles(actions: &[Action]) -> Vec<String> {
+    let mut out = Vec::new();
+    for act in actions {
+        let raw = match act {
+            Action::UiaSetValue { value, .. } => value.as_str(),
+            Action::TypeText { text, .. } => text.as_str(),
+            _ => continue,
+        };
+        for line in raw.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                out.push(t.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
 fn decide_watch_frame(
     fresh: &[String],
     fresh_low: &[String],
@@ -5300,7 +5521,9 @@ fn decide_watch_frame(
     compiled: &[(usize, Vec<String>, Vec<String>)],
     eligible: &[bool],
     wake_needles: &[(String, String)],
+    post_wake_urgent_needles: &[(String, String)],
     post_wake_needles: &[(String, String)],
+    post_wake_echo_needles: &[String],
     post_wake_hits: &mut u32,
     post_wake_target: u32,
 ) -> WatchFrameDecision {
@@ -5330,11 +5553,28 @@ fn decide_watch_frame(
         }
     }
 
-    // Priority 2b: Post-action counted wake patterns (only evaluated on post-action frames,
-    // never on inter-turn backlog). Counts each matching newly appeared line until target is met.
+    // Priority 2a: Post-action immediate (uncounted) wake patterns (wakes on match #1,
+    // never evaluated on stale pre-action backlog when initial_actions is non-empty).
+    for (orig_pat, low_pat) in post_wake_urgent_needles {
+        if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
+            return WatchFrameDecision::Wake {
+                pattern: orig_pat.clone(),
+            };
+        }
+    }
+
+    // Priority 2b: Post-action counted wake patterns (counts each matching newly appeared line
+    // until target is met, optionally skipping echoed initial-action lines).
     if !post_wake_needles.is_empty() {
         let target = post_wake_target.max(1);
         for ln in fresh_low {
+            if !post_wake_echo_needles.is_empty()
+                && post_wake_echo_needles
+                    .iter()
+                    .any(|echo| ln.contains(echo.as_str()))
+            {
+                continue;
+            }
             if let Some((orig_pat, _)) = post_wake_needles
                 .iter()
                 .find(|(_, low_pat)| ln.contains(low_pat))
@@ -5594,6 +5834,8 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5619,6 +5861,8 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5642,6 +5886,8 @@ mod tests {
                 &eligible,
                 &wakes,
                 &[],
+                &[],
+                &[],
                 &mut post_hits,
                 1,
             ),
@@ -5652,11 +5898,21 @@ mod tests {
     #[test]
     fn post_wake_count_waits_for_n_matches_while_urgent_wake_preempts() {
         let post_wakes = vec![("Prompt>".to_string(), "prompt>".to_string())];
+        let post_urgent = vec![("BLOCKED:".to_string(), "blocked:".to_string())];
         let urgent_wakes = vec![("ALERT".to_string(), "alert".to_string())];
+        let echo_needles = collect_action_echo_needles(&[Action::UiaSetValue {
+            ref_id: "Input".into(),
+            value: "run batch\n".into(),
+        }]);
         let mut hits = 0u32;
 
-        // Frame 1 has 2 post-wake matches; target is 3 -> does not wake yet.
-        let f1 = vec!["Prompt> step 1".to_string(), "Prompt> step 2".to_string()];
+        // Frame 1 has an echoed command line + 2 real post-wake matches; target is 3 -> echo is
+        // ignored so hits == 2 and it does not wake early.
+        let f1 = vec![
+            "Prompt> run batch".to_string(),
+            "Prompt> step 1".to_string(),
+            "Prompt> step 2".to_string(),
+        ];
         let f1_low: Vec<String> = f1.iter().map(|s| s.to_ascii_lowercase()).collect();
         assert_eq!(
             decide_watch_frame(
@@ -5666,7 +5922,9 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
+                &echo_needles,
                 &mut hits,
                 3,
             ),
@@ -5685,7 +5943,9 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
+                &echo_needles,
                 &mut hits,
                 3,
             ),
@@ -5707,7 +5967,9 @@ mod tests {
                 &[],
                 &[],
                 &urgent_wakes,
+                &post_urgent,
                 &post_wakes,
+                &echo_needles,
                 &mut hits2,
                 4,
             ),
@@ -5716,6 +5978,73 @@ mod tests {
             }
         );
         assert_eq!(hits2, 0);
+
+        // Post-action urgent wake preempts immediately on match #1 even when target > 1.
+        let f4 = vec!["BLOCKED: cannot proceed".to_string()];
+        let f4_low: Vec<String> = f4.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(
+                &f4,
+                &f4_low,
+                &[],
+                &[],
+                &[],
+                &urgent_wakes,
+                &post_urgent,
+                &post_wakes,
+                &echo_needles,
+                &mut hits2,
+                4,
+            ),
+            WatchFrameDecision::Wake {
+                pattern: "BLOCKED:".into(),
+            }
+        );
+        assert_eq!(hits2, 0);
+    }
+
+    #[test]
+    fn backlog_wakes_respect_initial_actions_boundary() {
+        let wake = vec![("URGENT".to_string(), "urgent".to_string())];
+        let post_urgent = vec![("BLOCKED:".to_string(), "blocked:".to_string())];
+        let post_counted = vec![("Prompt>".to_string(), "prompt>".to_string())];
+        let backlog = vec![
+            "Prompt> step 1".to_string(),
+            "BLOCKED: stale error".to_string(),
+            "Prompt> step 2".to_string(),
+        ];
+
+        // When initial_actions is non-empty (eval_post_wakes = false), post-wake patterns must NOT
+        // fire on stale backlog and post_wake_hits must remain 0.
+        let mut hits = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog, &wake, &post_urgent, &post_counted, &mut hits, 2, false),
+            None
+        );
+        assert_eq!(hits, 0);
+
+        // When initial_actions is empty (eval_post_wakes = true), post_wake_urgent fires immediately.
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog, &wake, &post_urgent, &post_counted, &mut hits, 2, true),
+            Some("BLOCKED:".to_string())
+        );
+
+        // When initial_actions is empty and no urgent pattern matches, counted post_wake accumulates
+        // backlog hits and wakes once target is reached.
+        let backlog_prompts = vec!["Prompt> a".to_string(), "Prompt> b".to_string()];
+        let mut hits2 = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog_prompts, &wake, &post_urgent, &post_counted, &mut hits2, 3, true),
+            None
+        );
+        assert_eq!(hits2, 2);
+
+        let mut hits3 = 0u32;
+        assert_eq!(
+            evaluate_backlog_wakes(&backlog_prompts, &wake, &post_urgent, &post_counted, &mut hits3, 2, true),
+            Some("Prompt>".to_string())
+        );
+        assert_eq!(hits3, 2);
     }
 
     #[test]
