@@ -78,7 +78,7 @@ pub fn run_mcp_stdio(engine: Arc<CubitEngine>) -> Result<()> {
                             "name": SERVER_NAME,
                             "version": SERVER_VERSION
                         },
-                        "instructions": "Cubit is an ultra-low-latency Windows screen introspection and input engine. Prefer `step` (act + smart settle + observe in one round-trip) and `@eN` refs from `observe` for surgical speed and accuracy. Use `ax_format: 'diff'` on consecutive turns and `capture_burst` for multi-frame animations or transitions."
+                        "instructions": "Cubit is an ultra-low-latency Windows screen introspection and input engine. Prefer calling Cubit over this persistent MCP server rather than spawning CLI subprocesses to avoid per-call shell startup latency. Prefer `step` (act + smart settle + observe in one round-trip), `watch` (with `uia_value_source`, local `reflex_rules`, and `post_wake_on_contains` for streaming UIs), and `@eN` refs from `observe` for surgical speed and accuracy. Use `ax_format: 'diff'` on consecutive turns and `capture_burst` for multi-frame animations or transitions."
                     }
                 })
             }
@@ -1047,7 +1047,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "watch",
-            "description": "Condition-gated local Rust watcher with optional initial_actions, inactivity guard (idle_wake_ms), and multi-rule sub-15ms local reflex_rules (supporting both stopping and continuous stop_after=false reflexes with cooldown_ms and max_triggers): monitors ROI changes with zero-alloc DXGI ROI hashing, runs differential strip OCR only on changed frames, executes local reflexes without an LLM round-trip, and wakes once any wake_on_contains pattern appears.",
+            "description": "Condition-gated local Rust watcher with optional initial_actions, inactivity guard (idle_wake_ms), event-driven UIA ValuePattern streaming (uia_value_source), post-action wake filters (post_wake_on_contains / post_wake_urgent_on_contains / post_wake_count / post_wake_ignore_echo), backlog action abort (skip_actions_on_backlog_wake), and multi-rule sub-15ms local reflex_rules (supporting stopping and continuous stop_after=false reflexes with cooldown_ms, max_triggers, and stateful suppress_on_contains/suppress_ms/unsuppress_on_contains).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1055,18 +1055,24 @@ fn tool_definitions() -> Value {
                     "capture_occluded_window": { "type": "boolean", "default": false },
                     "ocr_crop": { "type": "object" },
                     "ocr_crop_norm": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "uia_value_source": { "type": "string", "description": "Optional UIA @eN ref, AutomationId, or node name substring to watch via event-driven ValuePattern instead of pixel capture + OCR (sub-1ms, background-safe)." },
                     "initial_actions": { "type": "array", "items": { "type": "object" } },
-                    "wake_on_contains": { "type": "array", "items": { "type": "string" } },
+                    "wake_on_contains": { "type": "array", "items": { "type": "string" }, "description": "Case-insensitive substrings on newly appeared lines (including inter-turn backlog) that wake immediately on match #1." },
+                    "post_wake_on_contains": { "type": "array", "items": { "type": "string" }, "description": "Case-insensitive substrings counted only on post-action lines (or backlog when initial_actions is empty) until post_wake_count matches are seen." },
+                    "post_wake_urgent_on_contains": { "type": "array", "items": { "type": "string" }, "description": "Case-insensitive substrings that wake immediately on match #1 (ignoring post_wake_count) strictly on post-action lines." },
+                    "post_wake_count": { "type": "integer", "default": 1, "description": "Number of post_wake_on_contains line matches required to wake (default 1)." },
+                    "skip_actions_on_backlog_wake": { "type": "boolean", "default": false, "description": "When true, if inter-turn backlog already matches wake_on_contains, return immediately without executing initial_actions." },
+                    "post_wake_ignore_echo": { "type": "boolean", "default": false, "description": "When true, exclude lines containing submitted initial_actions text when counting post_wake_on_contains matches." },
                     "reflex_rules": {
                         "type": "array",
-                        "description": "Ordered reflex rules: { name, match_contains, exclude_contains (optional), actions, stop_after (default true), cooldown_ms (default 0), max_triggers (default 0) }. Stopping rules (stop_after=true) and wake_on_contains take precedence over continuous rules on the same frame.",
+                        "description": "Ordered reflex rules: { name, match_contains, exclude_contains (optional), actions, stop_after (default true), cooldown_ms (default 0), max_triggers (default 0), suppress_on_contains (optional), suppress_ms (optional), unsuppress_on_contains (optional) }. Stopping rules (stop_after=true) and wake_on_contains take precedence over continuous rules on the same frame.",
                         "items": { "type": "object" }
                     },
-                    "max_wait_ms": { "type": "integer", "default": 12000 },
+                    "max_wait_ms": { "type": "integer", "default": 12000, "description": "Hard wall-clock timeout in ms (100..300000)." },
                     "poll_interval_ms": { "type": "integer", "default": 25 },
                     "min_wait_ms": { "type": "integer", "default": 0 },
                     "post_match_ms": { "type": "integer", "default": 45 },
-                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms after min_wait_ms" },
+                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms after min_wait_ms (100..300000)." },
                     "reset_baseline": { "type": "boolean", "default": false, "description": "Snapshot current ROI right before initial_actions instead of evaluating inter-turn backlog" }
                 }
             }
@@ -1089,9 +1095,9 @@ fn tool_definitions() -> Value {
                     "wake_on_title_contains": { "type": "array", "items": { "type": "string" } },
                     "bookmark_flight_recorder": { "type": "boolean", "default": true },
                     "observe_on_wake": { "type": "boolean", "default": true },
-                    "max_wait_ms": { "type": "integer", "default": 12000 },
+                    "max_wait_ms": { "type": "integer", "default": 12000, "description": "Hard wall-clock timeout in ms (100..300000)." },
                     "poll_interval_ms": { "type": "integer", "default": 40 },
-                    "idle_wake_ms": { "type": "integer" }
+                    "idle_wake_ms": { "type": "integer", "description": "Optional inactivity guard in ms (100..300000)." }
                 }
             }
         },
@@ -1107,4 +1113,34 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_watch_schema_exposes_uia_and_post_wake_controls() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().expect("tool_definitions returns JSON array");
+        let watch = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("watch"))
+            .expect("watch tool present");
+        let props = watch["inputSchema"]["properties"]
+            .as_object()
+            .expect("watch properties object");
+        for key in [
+            "uia_value_source",
+            "post_wake_on_contains",
+            "post_wake_urgent_on_contains",
+            "post_wake_count",
+            "skip_actions_on_backlog_wake",
+            "post_wake_ignore_echo",
+            "max_wait_ms",
+            "idle_wake_ms",
+        ] {
+            assert!(props.contains_key(key), "missing MCP watch property: {key}");
+        }
+    }
 }

@@ -1107,7 +1107,7 @@ pub struct WatchRequest {
     /// Highest-priority local reflex rules (e.g., emergency flee/cancel) evaluated before `wake_on_contains`.
     #[serde(default)]
     pub reflex_rules: Vec<WatchReflexRule>,
-    /// Hard wall-clock timeout in milliseconds (default 12000, max 60000).
+    /// Hard wall-clock timeout in milliseconds (default 12000, max 300000).
     #[serde(default = "default_watch_max_wait_ms")]
     pub max_wait_ms: u64,
     /// DXGI / occluded poll cadence in milliseconds (default 25).

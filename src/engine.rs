@@ -3058,7 +3058,7 @@ impl CubitEngine {
 
         let watch_start = Instant::now();
         let deadline =
-            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 300_000));
         let poll_ms = req.poll_interval_ms.clamp(8, 250) as u32;
         let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
         let post_match = Duration::from_millis(req.post_match_ms.min(500));
@@ -3102,7 +3102,7 @@ impl CubitEngine {
         let mut cur_occluded = use_occluded;
         let idle_wake_dur = req
             .idle_wake_ms
-            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+            .map(|ms| Duration::from_millis(ms.clamp(100, 300_000)));
         let mut last_new_line_at = watch_start;
         let suppress_compiled: Vec<(Vec<String>, Vec<String>)> = req
             .reflex_rules
@@ -3700,7 +3700,7 @@ impl CubitEngine {
 
         let watch_start = Instant::now();
         let deadline =
-            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+            watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 300_000));
         let poll_ms = req.poll_interval_ms.clamp(8, 250);
         let min_wait = Duration::from_millis(req.min_wait_ms.min(5000));
         let post_match = Duration::from_millis(req.post_match_ms.min(500));
@@ -3729,7 +3729,7 @@ impl CubitEngine {
         let mut pending_eval = false;
         let idle_wake_dur = req
             .idle_wake_ms
-            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+            .map(|ms| Duration::from_millis(ms.clamp(100, 300_000)));
         let mut last_new_line_at = watch_start;
         let suppress_compiled: Vec<(Vec<String>, Vec<String>)> = req
             .reflex_rules
@@ -5129,11 +5129,11 @@ impl CubitEngine {
         let actions_us = elapsed_us(t_act);
 
         let watch_start = Instant::now();
-        let deadline = watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 60_000));
+        let deadline = watch_start + Duration::from_millis(req.max_wait_ms.clamp(100, 300_000));
         let poll_dur = Duration::from_millis(req.poll_interval_ms.clamp(15, 500));
         let idle_dur = req
             .idle_wake_ms
-            .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
+            .map(|ms| Duration::from_millis(ms.clamp(100, 300_000)));
         let mut last_activity = watch_start;
         let mut polls = 0u32;
         let mut all_events: Vec<WorkspaceWatchEvent> = Vec::new();
