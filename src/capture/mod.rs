@@ -40,28 +40,20 @@ pub struct CaptureEngine {
     frame_seq: AtomicU64,
     last_frame_hash: AtomicU64,
     last_frame: Mutex<Option<RawFrame>>,
-    last_dxgi_retry: Mutex<Instant>,
+    last_dxgi_retry: Mutex<Option<Instant>>,
 }
 
 impl CaptureEngine {
     pub fn new() -> Self {
-        let dxgi = match DxgiManager::try_new() {
-            Ok(mgr) => {
-                debug!("CaptureEngine initialized with DXGI ({} outputs)", mgr.outputs.len());
-                Some(mgr)
-            }
-            Err(e) => {
-                warn!("DXGI Desktop Duplication unavailable at startup, using GDI fallback: {e}");
-                None
-            }
-        };
-
+        // Lazy-initialize DXGI Desktop Duplication on first pixel-capture request so
+        // zero-pixel UIA sessions never hold an active `IDXGIOutputDuplication` handle
+        // (which can trigger DWM/MPO/VRR monitor flashes and wastes GPU memory).
         Self {
-            dxgi: Mutex::new(dxgi),
+            dxgi: Mutex::new(None),
             frame_seq: AtomicU64::new(1),
             last_frame_hash: AtomicU64::new(0),
             last_frame: Mutex::new(None),
-            last_dxgi_retry: Mutex::new(Instant::now()),
+            last_dxgi_retry: Mutex::new(None),
         }
     }
 
@@ -76,6 +68,8 @@ impl CaptureEngine {
     pub fn backend_name(&self) -> &'static str {
         if self.dxgi.lock().is_some() {
             "dxgi"
+        } else if self.last_dxgi_retry.lock().is_none() {
+            "lazy"
         } else {
             "gdi"
         }
@@ -86,13 +80,32 @@ impl CaptureEngine {
             return;
         }
         let mut last_retry = self.last_dxgi_retry.lock();
-        if last_retry.elapsed() < Duration::from_secs(15) {
-            return;
+        if let Some(prev) = *last_retry {
+            if prev.elapsed() < Duration::from_secs(15) {
+                return;
+            }
         }
-        *last_retry = Instant::now();
-        if let Ok(mgr) = DxgiManager::try_new() {
-            debug!("Recovered DXGI Desktop Duplication ({} outputs)", mgr.outputs.len());
-            *guard = Some(mgr);
+        let is_first_init = last_retry.is_none();
+        *last_retry = Some(Instant::now());
+        match DxgiManager::try_new() {
+            Ok(mgr) => {
+                if is_first_init {
+                    debug!(
+                        "CaptureEngine lazily initialized DXGI ({} outputs)",
+                        mgr.outputs.len()
+                    );
+                } else {
+                    debug!(
+                        "Recovered DXGI Desktop Duplication ({} outputs)",
+                        mgr.outputs.len()
+                    );
+                }
+                *guard = Some(mgr);
+            }
+            Err(e) if is_first_init => {
+                warn!("DXGI Desktop Duplication unavailable, using GDI fallback: {e}");
+            }
+            Err(_) => {}
         }
     }
 
