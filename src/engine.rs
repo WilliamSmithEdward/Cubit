@@ -2260,7 +2260,7 @@ impl CubitEngine {
                             name_contains: ref_id.clone(),
                             value: value.clone(),
                         },
-                        600,
+                        800,
                     )?;
                     Ok((None, Some(msg)))
                 }

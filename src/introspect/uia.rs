@@ -773,6 +773,38 @@ impl UiaWorkerState {
         None
     }
 
+    fn lookup_cached_ref_with_gen(&self, ref_id: &str) -> Option<(u64, String)> {
+        let normalized = if ref_id.starts_with("@e") {
+            ref_id.to_string()
+        } else {
+            format!("@e{}", ref_id.trim_start_matches('e'))
+        };
+        for (gen_id, map) in self.generations.iter().rev() {
+            if map.contains_key(&normalized) {
+                return Some((*gen_id, normalized));
+            }
+        }
+        None
+    }
+
+    fn lookup_cached_ref_in_gen_mut(
+        &mut self,
+        gen_id: u64,
+        ref_id: &str,
+    ) -> Option<&mut CachedRef> {
+        let normalized = if ref_id.starts_with("@e") {
+            ref_id.to_string()
+        } else {
+            format!("@e{}", ref_id.trim_start_matches('e'))
+        };
+        for (gid, map) in self.generations.iter_mut().rev() {
+            if *gid == gen_id {
+                return map.get_mut(&normalized);
+            }
+        }
+        None
+    }
+
     fn resolve_ref(&self, ref_id: &str) -> Result<ResolvedElement> {
         let cached = self
             .lookup_cached_ref(ref_id)
@@ -860,10 +892,12 @@ impl UiaWorkerState {
                     name_contains,
                     value,
                 } => {
-                    let try_set = |st: &mut Self, key: &str| -> Result<String> {
+                    let try_set = |st: &mut Self, gen_id: u64, key: &str| -> Result<String> {
                         let c = st
-                            .lookup_cached_ref_mut(key)
-                            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?;
+                            .lookup_cached_ref_in_gen_mut(gen_id, key)
+                            .ok_or_else(|| {
+                                anyhow!("Matched ref '{key}' (gen {gen_id}) missing from cache")
+                            })?;
                         let bstr = BSTR::from(value.as_str());
                         if let Some(ref pat) = c.value_pattern {
                             if pat.SetValue(&bstr).is_ok() {
@@ -881,28 +915,28 @@ impl UiaWorkerState {
                         c.value_pattern = Some(pat);
                         Ok(format!("SetValue on {} \"{}\"", key, c.node.name))
                     };
-                    let key =
+                    let (gen_id, key) =
                         self.resolve_value_cached_key(None, *root_hwnd, Some(name_contains))?;
-                    match try_set(self, &key) {
+                    match try_set(self, gen_id, &key) {
                         Ok(msg) => Ok(msg),
                         Err(_) => {
                             // UIA tree may have re-indexed or the cached COM handle may be stale;
-                            // refresh `root_hwnd` once and retry by name.
+                            // refresh `root_hwnd` once with a generous budget and retry by name.
                             let _ = self.snapshot(&UiaQueryOptions {
                                 root_hwnd: *root_hwnd,
                                 max_depth: 10,
-                                max_nodes: 350,
-                                budget_ms: 250,
+                                max_nodes: 500,
+                                budget_ms: 400,
                                 include_offscreen: false,
                                 start_ref_index: 1,
                                 merge_generation: false,
                             })?;
-                            let fresh_key = self.resolve_value_cached_key(
+                            let (fresh_gen, fresh_key) = self.resolve_value_cached_key(
                                 None,
                                 *root_hwnd,
                                 Some(name_contains),
                             )?;
-                            try_set(self, &fresh_key)
+                            try_set(self, fresh_gen, &fresh_key)
                         }
                     }
                 }
@@ -1092,10 +1126,10 @@ impl UiaWorkerState {
         ref_id: Option<&str>,
         root_hwnd: u64,
         name_contains: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(u64, String)> {
         if let Some(rid) = ref_id {
-            if self.lookup_cached_ref_mut(rid).is_some() {
-                return Ok(rid.to_string());
+            if let Some(found) = self.lookup_cached_ref_with_gen(rid) {
+                return Ok(found);
             }
             return Err(anyhow!("Ref '{rid}' not found (run observe first)"));
         }
@@ -1106,50 +1140,23 @@ impl UiaWorkerState {
             .ok_or_else(|| anyhow!("read_value requires either ref_id or name_contains"))?;
 
         // Fast path: match against recent cached generations newest-first (~0.3ms, zero tree walk!).
-        // Matches either `automation_id` or `name` (case-insensitive), preferring exact matches.
-        let find_matching_key = |gens: &VecDeque<(u64, HashMap<String, CachedRef>)>| -> Option<String> {
-            let mut best: Option<(String, bool)> = None;
-            for (_, map) in gens.iter().rev() {
-                for (k, v) in map {
-                    if root_hwnd != 0 && v.node.hwnd != root_hwnd {
-                        continue;
-                    }
-                    if !v.node.patterns.iter().any(|p| p == "value") {
-                        continue;
-                    }
-                    let id_low = v.node.automation_id.to_ascii_lowercase();
-                    let name_low = v.node.name.to_ascii_lowercase();
-                    if (!id_low.is_empty() && id_low == needle) || name_low == needle {
-                        return Some(k.clone());
-                    }
-                    if best.is_none()
-                        && ((!id_low.is_empty() && id_low.contains(&needle))
-                            || name_low.contains(&needle))
-                    {
-                        best = Some((k.clone(), false));
-                    }
-                }
-                if best.is_some() {
-                    break;
-                }
-            }
-            best.map(|(k, _)| k)
-        };
-
-        let matched_key = match find_matching_key(&self.generations) {
-            Some(k) => Some(k),
+        // Returns the exact `(gen_id, key)` pair so callers never alias a matched `@eN` from an
+        // older generation onto a different element at `@eN` in a newer generation.
+        let matched_key = match find_value_node_in_generations(&self.generations, root_hwnd, &needle)
+        {
+            Some(found) => Some(found),
             None => {
                 // Populate cache for `root_hwnd` once, then re-match.
                 let _ = self.snapshot(&UiaQueryOptions {
                     root_hwnd,
                     max_depth: 10,
-                    max_nodes: 350,
-                    budget_ms: 250,
+                    max_nodes: 500,
+                    budget_ms: 400,
                     include_offscreen: false,
                     start_ref_index: 1,
                     merge_generation: false,
                 })?;
-                find_matching_key(&self.generations)
+                find_value_node_in_generations(&self.generations, root_hwnd, &needle)
             }
         };
 
@@ -1169,18 +1176,39 @@ impl UiaWorkerState {
         name_contains: Option<&str>,
     ) -> Result<UiaNodeValue> {
         let start = Instant::now();
-        let key = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
-        let c = self
-            .lookup_cached_ref_mut(&key)
-            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?;
-        let value = Self::read_raw_value_from_cached(c)?;
-        Ok(UiaNodeValue {
-            ref_id: c.node.ref_id.clone().or_else(|| Some(key)),
-            name: c.node.name.clone(),
-            control_type: c.node.control_type.clone(),
-            value,
-            elapsed_us: elapsed_us(start),
-        })
+        let try_read = |st: &mut Self, gen_id: u64, key: &str| -> Result<UiaNodeValue> {
+            let c = st
+                .lookup_cached_ref_in_gen_mut(gen_id, key)
+                .ok_or_else(|| anyhow!("Matched ref '{key}' (gen {gen_id}) missing from cache"))?;
+            let value = Self::read_raw_value_from_cached(c)?;
+            Ok(UiaNodeValue {
+                ref_id: c.node.ref_id.clone().or_else(|| Some(key.to_string())),
+                name: c.node.name.clone(),
+                control_type: c.node.control_type.clone(),
+                value,
+                elapsed_us: elapsed_us(start),
+            })
+        };
+        let (gen_id, key) = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
+        match try_read(self, gen_id, &key) {
+            Ok(val) => Ok(val),
+            Err(e) if ref_id.is_none() && root_hwnd != 0 => {
+                // Re-snapshot `root_hwnd` once and retry by name if the cached COM handle went stale.
+                let _ = self.snapshot(&UiaQueryOptions {
+                    root_hwnd,
+                    max_depth: 10,
+                    max_nodes: 500,
+                    budget_ms: 400,
+                    include_offscreen: false,
+                    start_ref_index: 1,
+                    merge_generation: false,
+                })?;
+                let (fresh_gen, fresh_key) =
+                    self.resolve_value_cached_key(None, root_hwnd, name_contains)?;
+                try_read(self, fresh_gen, &fresh_key).map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn subscribe_value_changed(
@@ -1190,30 +1218,54 @@ impl UiaWorkerState {
         name_contains: Option<&str>,
         notify_tx: Sender<()>,
     ) -> Result<u64> {
-        let key = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
-        let elem = self
-            .lookup_cached_ref_mut(&key)
-            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?
-            .element
-            .clone();
-        let handler: IUIAutomationPropertyChangedEventHandler =
-            ValueChangedHandler { notify_tx }.into();
-        let props = [UIA_ValueValuePropertyId];
-        unsafe {
-            self.uia
-                .AddPropertyChangedEventHandlerNativeArray(
-                    &elem,
-                    TreeScope_Element,
-                    None,
-                    &handler,
-                    &props,
-                )
-                .map_err(|e| anyhow!("AddPropertyChangedEventHandlerNativeArray failed: {e}"))?;
+        let try_subscribe = |st: &mut Self,
+                             gen_id: u64,
+                             key: &str,
+                             tx: Sender<()>|
+         -> Result<u64> {
+            let elem = st
+                .lookup_cached_ref_in_gen_mut(gen_id, key)
+                .ok_or_else(|| anyhow!("Matched ref '{key}' (gen {gen_id}) missing from cache"))?
+                .element
+                .clone();
+            let handler: IUIAutomationPropertyChangedEventHandler =
+                ValueChangedHandler { notify_tx: tx }.into();
+            let props = [UIA_ValueValuePropertyId];
+            unsafe {
+                st.uia
+                    .AddPropertyChangedEventHandlerNativeArray(
+                        &elem,
+                        TreeScope_Element,
+                        None,
+                        &handler,
+                        &props,
+                    )
+                    .map_err(|e| anyhow!("AddPropertyChangedEventHandlerNativeArray failed: {e}"))?;
+            }
+            let sub_id = st.next_sub_id;
+            st.next_sub_id = st.next_sub_id.wrapping_add(1).max(1);
+            st.value_subs.insert(sub_id, (elem, handler));
+            Ok(sub_id)
+        };
+        let (gen_id, key) = self.resolve_value_cached_key(ref_id, root_hwnd, name_contains)?;
+        match try_subscribe(self, gen_id, &key, notify_tx.clone()) {
+            Ok(sub_id) => Ok(sub_id),
+            Err(e) if ref_id.is_none() && root_hwnd != 0 => {
+                let _ = self.snapshot(&UiaQueryOptions {
+                    root_hwnd,
+                    max_depth: 10,
+                    max_nodes: 500,
+                    budget_ms: 400,
+                    include_offscreen: false,
+                    start_ref_index: 1,
+                    merge_generation: false,
+                })?;
+                let (fresh_gen, fresh_key) =
+                    self.resolve_value_cached_key(None, root_hwnd, name_contains)?;
+                try_subscribe(self, fresh_gen, &fresh_key, notify_tx).map_err(|_| e)
+            }
+            Err(e) => Err(e),
         }
-        let sub_id = self.next_sub_id;
-        self.next_sub_id = self.next_sub_id.wrapping_add(1).max(1);
-        self.value_subs.insert(sub_id, (elem, handler));
-        Ok(sub_id)
     }
 
     fn unsubscribe_value_changed(&mut self, sub_id: u64) {
@@ -1753,4 +1805,145 @@ pub fn ax_tree_signature(snap: &AxTreeSnapshot) -> u64 {
         }
     }
     h
+}
+
+/// Pure helper: find the newest generation + ref key matching `needle` (case-insensitive exact or
+/// substring match on `automation_id` or `name`) among UIA ValuePattern nodes for `root_hwnd`.
+/// Returning `(gen_id, key)` ensures callers never alias a matched `@eN` from an older generation
+/// onto an unrelated control that later occupied `@eN` in a newer generation.
+fn find_value_node_in_generations<T: std::borrow::Borrow<AxNode>>(
+    gens: &VecDeque<(u64, HashMap<String, T>)>,
+    root_hwnd: u64,
+    needle_lower: &str,
+) -> Option<(u64, String)> {
+    let mut best: Option<(u64, String)> = None;
+    for (gen_id, map) in gens.iter().rev() {
+        for (k, v) in map {
+            let node = v.borrow();
+            if root_hwnd != 0 && node.hwnd != root_hwnd {
+                continue;
+            }
+            if !node.patterns.iter().any(|p| p == "value") {
+                continue;
+            }
+            let id_low = node.automation_id.to_ascii_lowercase();
+            let name_low = node.name.to_ascii_lowercase();
+            if (!id_low.is_empty() && id_low == needle_lower) || name_low == needle_lower {
+                return Some((*gen_id, k.clone()));
+            }
+            if best.is_none()
+                && ((!id_low.is_empty() && id_low.contains(needle_lower))
+                    || name_low.contains(needle_lower))
+            {
+                best = Some((*gen_id, k.clone()));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best
+}
+
+impl std::borrow::Borrow<AxNode> for CachedRef {
+    fn borrow(&self) -> &AxNode {
+        &self.node
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_value_node(hwnd: u64, ref_id: &str, automation_id: &str, name: &str) -> AxNode {
+        AxNode {
+            ref_id: Some(ref_id.to_string()),
+            depth: 2,
+            control_type: "Edit".to_string(),
+            name: name.to_string(),
+            automation_id: automation_id.to_string(),
+            class_name: String::new(),
+            value: None,
+            toggle_state: None,
+            is_selected: None,
+            expand_state: None,
+            rect: Rect::default(),
+            is_enabled: true,
+            is_offscreen: false,
+            has_focus: false,
+            is_focusable: true,
+            patterns: vec!["value".to_string()],
+            hwnd,
+            pid: 1,
+        }
+    }
+
+    #[test]
+    fn generation_scoped_lookup_prevents_ref_aliasing_across_generations() {
+        let mut gens: VecDeque<(u64, HashMap<String, AxNode>)> = VecDeque::new();
+
+        // Gen 1: target input was @e20.
+        let mut g1 = HashMap::new();
+        g1.insert(
+            "@e20".to_string(),
+            mk_value_node(0x100, "@e20", "App.CommandInput.Tab1", "Command input"),
+        );
+        gens.push_back((1, g1));
+
+        // Gen 2 (e.g., truncated snapshot or different window): @e20 is now a DIFFERENT read-only
+        // control, and the target input is absent from Gen 2.
+        let mut g2 = HashMap::new();
+        g2.insert(
+            "@e20".to_string(),
+            mk_value_node(0x100, "@e20", "App.TerminalOutput.Tab1", "Terminal output"),
+        );
+        gens.push_back((2, g2));
+
+        // Lookup by AutomationId must return Gen 1's (1, "@e20"), NOT Gen 2's unrelated @e20.
+        let found = find_value_node_in_generations(&gens, 0x100, "app.commandinput.tab1");
+        assert_eq!(found, Some((1, "@e20".to_string())));
+
+        // Once Gen 3 captures the shifted tree with target input at @e23, Gen 3 wins.
+        let mut g3 = HashMap::new();
+        g3.insert(
+            "@e20".to_string(),
+            mk_value_node(0x100, "@e20", "App.TerminalOutput.Tab1", "Terminal output"),
+        );
+        g3.insert(
+            "@e23".to_string(),
+            mk_value_node(0x100, "@e23", "App.CommandInput.Tab1", "Command input"),
+        );
+        gens.push_back((3, g3));
+
+        let found_shifted = find_value_node_in_generations(&gens, 0x100, "app.commandinput.tab1");
+        assert_eq!(found_shifted, Some((3, "@e23".to_string())));
+    }
+
+    #[test]
+    fn generation_scoped_lookup_respects_root_hwnd() {
+        let mut gens: VecDeque<(u64, HashMap<String, AxNode>)> = VecDeque::new();
+
+        let mut g1 = HashMap::new();
+        g1.insert(
+            "@e20".to_string(),
+            mk_value_node(0x100, "@e20", "App.Input", "Input"),
+        );
+        gens.push_back((1, g1));
+
+        let mut g2 = HashMap::new();
+        g2.insert(
+            "@e20".to_string(),
+            mk_value_node(0x200, "@e20", "App.Input", "Input"),
+        );
+        gens.push_back((2, g2));
+
+        assert_eq!(
+            find_value_node_in_generations(&gens, 0x100, "app.input"),
+            Some((1, "@e20".to_string()))
+        );
+        assert_eq!(
+            find_value_node_in_generations(&gens, 0x200, "app.input"),
+            Some((2, "@e20".to_string()))
+        );
+    }
 }
