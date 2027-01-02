@@ -59,6 +59,7 @@ pub struct CubitEngine {
     last_workspace_ax: Mutex<HashMap<u64, (WindowInfo, AxTreeSnapshot)>>,
     last_ocr_lines: Mutex<HashMap<u64, Vec<String>>>,
     last_uia_value_lines: Mutex<HashMap<(u64, String), Vec<String>>>,
+    last_visual_controls: Mutex<HashMap<String, (u64, Point)>>,
     last_ocr_cache: Mutex<HashMap<u64, OcrFrameCache>>,
     no_op_streak: AtomicU32,
     self_elevated: bool,
@@ -81,6 +82,7 @@ impl CubitEngine {
             last_workspace_ax: Mutex::new(HashMap::new()),
             last_ocr_lines: Mutex::new(HashMap::new()),
             last_uia_value_lines: Mutex::new(HashMap::new()),
+            last_visual_controls: Mutex::new(HashMap::new()),
             last_ocr_cache: Mutex::new(HashMap::new()),
             no_op_streak: AtomicU32::new(0),
             self_elevated: is_current_process_elevated(),
@@ -498,6 +500,7 @@ impl CubitEngine {
 
         let need_pixels = opts.include_image
             || opts.include_ocr
+            || opts.detect_visual_controls
             || (opts.auto_ocr_fallback && (opts.include_uia || diagnostics.target_window_hung));
         let want_uia = opts.include_uia
             && !diagnostics.target_window_hung
@@ -1008,6 +1011,38 @@ impl CubitEngine {
             }
         }
 
+        let visual_controls = if opts.detect_visual_controls {
+            if let Some(frame_ref) = raw_frame.as_ref() {
+                let mut exclude_rects: Vec<Rect> = Vec::new();
+                if let Some(o) = ocr.as_ref() {
+                    for line in &o.lines {
+                        exclude_rects.push(line.rect);
+                    }
+                }
+                if let Some(snap) = ax_snapshot.as_ref() {
+                    for node in &snap.nodes {
+                        if node.ref_id.is_some() && !node.rect.is_empty() {
+                            exclude_rects.push(node.rect);
+                        }
+                    }
+                }
+                let detected = crate::introspect::visual_controls::detect_visual_controls(
+                    frame_ref,
+                    &exclude_rects,
+                );
+                let mut map = self.last_visual_controls.lock();
+                map.clear();
+                for vc in &detected {
+                    map.insert(vc.ref_id.clone(), (target_hwnd, vc.center));
+                }
+                detected
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         timing.total_us = elapsed_us(total_start);
 
         Ok(ObserveResult {
@@ -1028,6 +1063,7 @@ impl CubitEngine {
             ocr,
             ocr_diff_text,
             uia_values,
+            visual_controls,
             events,
             image: encoded_image,
             diagnostics,
@@ -1626,6 +1662,26 @@ impl CubitEngine {
                 ))
             }
             ActionTarget::Ref(ref_id) => {
+                // Support clickable visual-control refs (`@vN`) from `observe --detect-icons`.
+                if ref_id.starts_with("@v") {
+                    let (hwnd, center) = self
+                        .last_visual_controls
+                        .lock()
+                        .get(ref_id)
+                        .copied()
+                        .ok_or_else(|| {
+                            anyhow!("Unknown or expired visual control ref '{ref_id}' (run observe --detect-icons)")
+                        })?;
+                    let note = if allow_unocclude && hwnd != 0 {
+                        let root = crate::introspect::windows::window_root_identity(hwnd)
+                            .map(|(r, _, _)| r)
+                            .unwrap_or(hwnd);
+                        self.maybe_unocclude_point(root, center)?
+                    } else {
+                        None
+                    };
+                    return Ok((center, note));
+                }
                 // Check `win32_fast`'s active generation first (~2us):
                 // - If found and alive, use it.
                 // - If found in the latest generation but its HWND closed (e.g. dismissed modal/popup),
@@ -2936,6 +2992,25 @@ impl CubitEngine {
             .idle_wake_ms
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
         let mut last_new_line_at = watch_start;
+        let suppress_compiled: Vec<(Vec<String>, Vec<String>)> = req
+            .reflex_rules
+            .iter()
+            .map(|r| {
+                (
+                    r.suppress_on_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                    r.unsuppress_on_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut suppressed_until: Vec<Option<Option<Instant>>> = vec![None; req.reflex_rules.len()];
         let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
         let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
         let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
@@ -3090,12 +3165,23 @@ impl CubitEngine {
                     last_new_line_at = Instant::now();
                     let fresh_low: Vec<String> =
                         fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
+                    let now = Instant::now();
+                    update_reflex_suppressions(
+                        &fresh_low,
+                        &req.reflex_rules,
+                        &suppress_compiled,
+                        &mut suppressed_until,
+                        now,
+                    );
 
                     let eligible_rules: Vec<bool> = req
                         .reflex_rules
                         .iter()
                         .enumerate()
                         .map(|(idx, rule)| {
+                            if is_reflex_suppressed(suppressed_until[idx], now) {
+                                return false;
+                            }
                             if rule.max_triggers > 0 && reflex_fire_counts[idx] >= rule.max_triggers {
                                 return false;
                             }
@@ -3477,6 +3563,25 @@ impl CubitEngine {
             .idle_wake_ms
             .map(|ms| Duration::from_millis(ms.clamp(100, 60_000)));
         let mut last_new_line_at = watch_start;
+        let suppress_compiled: Vec<(Vec<String>, Vec<String>)> = req
+            .reflex_rules
+            .iter()
+            .map(|r| {
+                (
+                    r.suppress_on_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                    r.unsuppress_on_contains
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut suppressed_until: Vec<Option<Option<Instant>>> = vec![None; req.reflex_rules.len()];
         let mut reflex_last_fired: Vec<Option<Instant>> = vec![None; req.reflex_rules.len()];
         let mut reflex_fire_counts: Vec<u32> = vec![0; req.reflex_rules.len()];
         let mut reflex_history: Vec<ReflexTriggerEvent> = Vec::new();
@@ -3522,11 +3627,22 @@ impl CubitEngine {
                 last_new_line_at = Instant::now();
                 let fresh_low: Vec<String> =
                     fresh.iter().map(|s| s.to_ascii_lowercase()).collect();
+                let now = Instant::now();
+                update_reflex_suppressions(
+                    &fresh_low,
+                    &req.reflex_rules,
+                    &suppress_compiled,
+                    &mut suppressed_until,
+                    now,
+                );
                 let eligible_rules: Vec<bool> = req
                     .reflex_rules
                     .iter()
                     .enumerate()
                     .map(|(idx, rule)| {
+                        if is_reflex_suppressed(suppressed_until[idx], now) {
+                            return false;
+                        }
                         if rule.max_triggers > 0 && reflex_fire_counts[idx] >= rule.max_triggers {
                             return false;
                         }
@@ -5120,6 +5236,41 @@ fn line_matches_rule_needles(line_low: &str, includes: &[String], excludes: &[St
         && !excludes.iter().any(|ex| line_low.contains(ex))
 }
 
+fn update_reflex_suppressions(
+    fresh_low: &[String],
+    rules: &[crate::types::WatchReflexRule],
+    suppress_compiled: &[(Vec<String>, Vec<String>)],
+    suppressed_until: &mut [Option<Option<Instant>>],
+    now: Instant,
+) {
+    for (idx, (sup_needles, unsup_needles)) in suppress_compiled.iter().enumerate() {
+        if sup_needles.is_empty() && unsup_needles.is_empty() {
+            continue;
+        }
+        for line_low in fresh_low {
+            if !unsup_needles.is_empty() && unsup_needles.iter().any(|n| line_low.contains(n)) {
+                suppressed_until[idx] = None;
+            }
+            if !sup_needles.is_empty() && sup_needles.iter().any(|n| line_low.contains(n)) {
+                let until = if rules[idx].suppress_ms > 0 {
+                    Some(now + Duration::from_millis(rules[idx].suppress_ms))
+                } else {
+                    None
+                };
+                suppressed_until[idx] = Some(until);
+            }
+        }
+    }
+}
+
+fn is_reflex_suppressed(state: Option<Option<Instant>>, now: Instant) -> bool {
+    match state {
+        None => false,
+        Some(None) => true,
+        Some(Some(deadline)) => now < deadline,
+    }
+}
+
 fn decide_watch_frame(
     fresh: &[String],
     fresh_low: &[String],
@@ -5421,5 +5572,58 @@ mod tests {
             decide_watch_frame(&f3, &f3_low, &rules, &compiled, &eligible, &wakes),
             WatchFrameDecision::ContinueReflexes(vec![(0, "Step ready for next pass".into())])
         );
+    }
+
+    #[test]
+    fn stateful_reflex_suppression_supports_timed_and_event_unsuppress() {
+        let rules = vec![
+            crate::types::WatchReflexRule {
+                name: "timed_rule".into(),
+                match_contains: vec!["ready".into()],
+                suppress_on_contains: vec!["rate limited".into()],
+                suppress_ms: 5000,
+                unsuppress_on_contains: vec!["limit cleared".into()],
+                ..Default::default()
+            },
+            crate::types::WatchReflexRule {
+                name: "latch_rule".into(),
+                match_contains: vec!["ready".into()],
+                suppress_on_contains: vec!["paused".into()],
+                suppress_ms: 0,
+                unsuppress_on_contains: vec!["resumed".into()],
+                ..Default::default()
+            },
+        ];
+        let compiled: Vec<(Vec<String>, Vec<String>)> = rules
+            .iter()
+            .map(|r| (r.suppress_on_contains.clone(), r.unsuppress_on_contains.clone()))
+            .collect();
+        let mut state = vec![None; rules.len()];
+        let t0 = Instant::now();
+
+        assert!(!is_reflex_suppressed(state[0], t0));
+        assert!(!is_reflex_suppressed(state[1], t0));
+
+        update_reflex_suppressions(
+            &["server: rate limited".into(), "worker paused".into()],
+            &rules,
+            &compiled,
+            &mut state,
+            t0,
+        );
+        assert!(is_reflex_suppressed(state[0], t0 + Duration::from_millis(1000)));
+        assert!(!is_reflex_suppressed(state[0], t0 + Duration::from_millis(5001)));
+        assert!(is_reflex_suppressed(state[1], t0 + Duration::from_secs(3600)));
+
+        // Early unsuppress clears both timed and latched suppressions immediately.
+        update_reflex_suppressions(
+            &["limit cleared".into(), "worker resumed".into()],
+            &rules,
+            &compiled,
+            &mut state,
+            t0 + Duration::from_millis(500),
+        );
+        assert!(!is_reflex_suppressed(state[0], t0 + Duration::from_millis(500)));
+        assert!(!is_reflex_suppressed(state[1], t0 + Duration::from_millis(500)));
     }
 }

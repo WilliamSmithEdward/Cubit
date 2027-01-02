@@ -382,6 +382,10 @@ pub struct ObserveOptions {
     /// rolling buffers).
     #[serde(default)]
     pub uia_read_value_diff: bool,
+    /// Opt-in pure-Rust detector for unlabeled visual controls (icons, toolbar buttons, toggles)
+    /// that do not overlap existing OCR text or UIA leaf controls.
+    #[serde(default)]
+    pub detect_visual_controls: bool,
     /// When targeting a specific window, use PrintWindow(PW_RENDERFULLCONTENT) to capture it even if occluded.
     #[serde(default)]
     pub capture_occluded_window: bool,
@@ -436,6 +440,7 @@ impl Default for ObserveOptions {
             auto_ocr_fallback: true,
             uia_read_values: Vec::new(),
             uia_read_value_diff: false,
+            detect_visual_controls: false,
             capture_occluded_window: false,
             include_events: true,
             include_windows: false,
@@ -612,6 +617,14 @@ pub struct UiaNodeValue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualControl {
+    pub ref_id: String,
+    pub kind: String,
+    pub rect: Rect,
+    pub center: Point,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveResult {
     pub timestamp_ms: u64,
     pub frame_seq: u64,
@@ -640,6 +653,8 @@ pub struct ObserveResult {
     pub ocr_diff_text: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub uia_values: Vec<UiaNodeValue>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub visual_controls: Vec<VisualControl>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub events: Vec<DesktopEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1000,6 +1015,18 @@ pub struct WatchReflexRule {
     /// Maximum number of times this rule may fire during one watch call (0 = unlimited when `stop_after == false`).
     #[serde(default)]
     pub max_triggers: u32,
+    /// Optional stateful suppression triggers: if any case-insensitive substring appears in a
+    /// newly observed line, this rule is suppressed for `suppress_ms` (or until `unsuppress_on_contains`
+    /// matches when `suppress_ms == 0`).
+    #[serde(default)]
+    pub suppress_on_contains: Vec<String>,
+    /// Duration in ms to suppress this rule after a `suppress_on_contains` match (`0` = indefinite
+    /// until `unsuppress_on_contains` matches or the watch ends).
+    #[serde(default)]
+    pub suppress_ms: u64,
+    /// Optional case-insensitive substrings that immediately clear any active suppression on this rule.
+    #[serde(default)]
+    pub unsuppress_on_contains: Vec<String>,
 }
 
 impl Default for WatchReflexRule {
@@ -1012,6 +1039,9 @@ impl Default for WatchReflexRule {
             stop_after: true,
             cooldown_ms: 0,
             max_triggers: 0,
+            suppress_on_contains: Vec::new(),
+            suppress_ms: 0,
+            unsuppress_on_contains: Vec::new(),
         }
     }
 }
