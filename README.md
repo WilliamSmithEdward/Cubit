@@ -50,6 +50,8 @@ The binary is built at `target/release/cubit.exe`.
 ## MCP Configuration (Recommended)
 
 > **Prefer the MCP server (`cubit mcp`) over CLI invocations whenever your agent supports MCP.** Running `cubit.exe` from a shell pays per-call process and shell startup overhead (often 3-4 seconds on Windows PowerShell) even when Cubit finishes in `<1 ms`. Keeping `cubit mcp` connected over stdio keeps the `CubitEngine`, DXGI surface, UIA handle cache, and guardrails hot in-process for ~1-5 ms tool round-trips.
+>
+> For a dedicated AI-agent playbook covering MCP-first patterns, guardrail locking, event-driven `watch` presets, and local reflex rules, see [AgentUsage.md](AgentUsage.md).
 
 ```json
 {
