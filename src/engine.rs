@@ -2260,7 +2260,7 @@ impl CubitEngine {
                             name_contains: ref_id.clone(),
                             value: value.clone(),
                         },
-                        600,
+                        800,
                     )?;
                     Ok((None, Some(msg)))
                 }
@@ -2950,6 +2950,14 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
+        let post_wake_needles: Vec<(String, String)> = req
+            .post_wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_target = req.post_wake_count.max(1);
+        let mut post_wake_hits: u32 = 0;
         let reflex_compiled: Vec<(usize, Vec<String>, Vec<String>)> = req
             .reflex_rules
             .iter()
@@ -3209,6 +3217,9 @@ impl CubitEngine {
                         &reflex_compiled,
                         &eligible_rules,
                         &wake_needles,
+                        &post_wake_needles,
+                        &mut post_wake_hits,
+                        post_wake_target,
                     ) {
                         WatchFrameDecision::StopReflex { rule_idx, line } => {
                             let rule = &req.reflex_rules[rule_idx];
@@ -3423,6 +3434,14 @@ impl CubitEngine {
             .filter(|s| !s.is_empty())
             .map(|s| (s.clone(), s.to_ascii_lowercase()))
             .collect();
+        let post_wake_needles: Vec<(String, String)> = req
+            .post_wake_on_contains
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.clone(), s.to_ascii_lowercase()))
+            .collect();
+        let post_wake_target = req.post_wake_count.max(1);
+        let mut post_wake_hits: u32 = 0;
 
         if let Ok((h, resolved_name, raw_val, us)) = read_raw() {
             total_uia_us += us;
@@ -3664,6 +3683,9 @@ impl CubitEngine {
                     &reflex_compiled,
                     &eligible_rules,
                     &wake_needles,
+                    &post_wake_needles,
+                    &mut post_wake_hits,
+                    post_wake_target,
                 ) {
                     WatchFrameDecision::StopReflex { rule_idx, line } => {
                         let rule = &req.reflex_rules[rule_idx];
@@ -5278,6 +5300,9 @@ fn decide_watch_frame(
     compiled: &[(usize, Vec<String>, Vec<String>)],
     eligible: &[bool],
     wake_needles: &[(String, String)],
+    post_wake_needles: &[(String, String)],
+    post_wake_hits: &mut u32,
+    post_wake_target: u32,
 ) -> WatchFrameDecision {
     // Priority 1: Stopping reflexes (stop_after == true) always take precedence on a frame.
     for (rule_idx, includes, excludes) in compiled {
@@ -5296,12 +5321,31 @@ fn decide_watch_frame(
         }
     }
 
-    // Priority 2: Wake patterns win over continuous maintenance reflexes on the same frame.
+    // Priority 2: Urgent wake patterns win over continuous maintenance reflexes on the same frame.
     for (orig_pat, low_pat) in wake_needles {
         if fresh_low.iter().any(|ln| ln.contains(low_pat)) {
             return WatchFrameDecision::Wake {
                 pattern: orig_pat.clone(),
             };
+        }
+    }
+
+    // Priority 2b: Post-action counted wake patterns (only evaluated on post-action frames,
+    // never on inter-turn backlog). Counts each matching newly appeared line until target is met.
+    if !post_wake_needles.is_empty() {
+        let target = post_wake_target.max(1);
+        for ln in fresh_low {
+            if let Some((orig_pat, _)) = post_wake_needles
+                .iter()
+                .find(|(_, low_pat)| ln.contains(low_pat))
+            {
+                *post_wake_hits = post_wake_hits.saturating_add(1);
+                if *post_wake_hits >= target {
+                    return WatchFrameDecision::Wake {
+                        pattern: orig_pat.clone(),
+                    };
+                }
+            }
         }
     }
 
@@ -5540,8 +5584,19 @@ mod tests {
             "Job completed successfully".to_string(),
         ];
         let f1_low: Vec<String> = f1.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut post_hits = 0u32;
         assert_eq!(
-            decide_watch_frame(&f1, &f1_low, &rules, &compiled, &eligible, &wakes),
+            decide_watch_frame(
+                &f1,
+                &f1_low,
+                &rules,
+                &compiled,
+                &eligible,
+                &wakes,
+                &[],
+                &mut post_hits,
+                1,
+            ),
             WatchFrameDecision::StopReflex {
                 rule_idx: 1,
                 line: "Job completed successfully".into(),
@@ -5556,7 +5611,17 @@ mod tests {
         ];
         let f2_low: Vec<String> = f2.iter().map(|s| s.to_ascii_lowercase()).collect();
         assert_eq!(
-            decide_watch_frame(&f2, &f2_low, &rules, &compiled, &eligible, &wakes),
+            decide_watch_frame(
+                &f2,
+                &f2_low,
+                &rules,
+                &compiled,
+                &eligible,
+                &wakes,
+                &[],
+                &mut post_hits,
+                1,
+            ),
             WatchFrameDecision::Wake {
                 pattern: "Build FAILED".into(),
             }
@@ -5569,9 +5634,88 @@ mod tests {
         ];
         let f3_low: Vec<String> = f3.iter().map(|s| s.to_ascii_lowercase()).collect();
         assert_eq!(
-            decide_watch_frame(&f3, &f3_low, &rules, &compiled, &eligible, &wakes),
+            decide_watch_frame(
+                &f3,
+                &f3_low,
+                &rules,
+                &compiled,
+                &eligible,
+                &wakes,
+                &[],
+                &mut post_hits,
+                1,
+            ),
             WatchFrameDecision::ContinueReflexes(vec![(0, "Step ready for next pass".into())])
         );
+    }
+
+    #[test]
+    fn post_wake_count_waits_for_n_matches_while_urgent_wake_preempts() {
+        let post_wakes = vec![("Prompt>".to_string(), "prompt>".to_string())];
+        let urgent_wakes = vec![("ALERT".to_string(), "alert".to_string())];
+        let mut hits = 0u32;
+
+        // Frame 1 has 2 post-wake matches; target is 3 -> does not wake yet.
+        let f1 = vec!["Prompt> step 1".to_string(), "Prompt> step 2".to_string()];
+        let f1_low: Vec<String> = f1.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(
+                &f1,
+                &f1_low,
+                &[],
+                &[],
+                &[],
+                &urgent_wakes,
+                &post_wakes,
+                &mut hits,
+                3,
+            ),
+            WatchFrameDecision::None
+        );
+        assert_eq!(hits, 2);
+
+        // Frame 2 has the 3rd post-wake match -> wakes!
+        let f2 = vec!["Prompt> step 3".to_string()];
+        let f2_low: Vec<String> = f2.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(
+                &f2,
+                &f2_low,
+                &[],
+                &[],
+                &[],
+                &urgent_wakes,
+                &post_wakes,
+                &mut hits,
+                3,
+            ),
+            WatchFrameDecision::Wake {
+                pattern: "Prompt>".into(),
+            }
+        );
+        assert_eq!(hits, 3);
+
+        // Urgent wake preempts immediately even when post_wake count is not yet satisfied.
+        let mut hits2 = 0u32;
+        let f3 = vec!["ALERT: urgent event".to_string()];
+        let f3_low: Vec<String> = f3.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert_eq!(
+            decide_watch_frame(
+                &f3,
+                &f3_low,
+                &[],
+                &[],
+                &[],
+                &urgent_wakes,
+                &post_wakes,
+                &mut hits2,
+                4,
+            ),
+            WatchFrameDecision::Wake {
+                pattern: "ALERT".into(),
+            }
+        );
+        assert_eq!(hits2, 0);
     }
 
     #[test]
