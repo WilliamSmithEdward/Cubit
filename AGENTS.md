@@ -39,3 +39,5 @@ These rules are the same in every WilliamSmithEdward repository.
   window titles, or domain logic in `src/`.
 - Verify changes with `cargo test --lib --bins --locked` and
   `cargo build --release --locked` with zero compiler warnings.
+- Prefer calling Cubit via its persistent MCP server (`cubit mcp`) whenever
+  available instead of spawning CLI subprocesses.

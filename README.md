@@ -47,7 +47,11 @@ cargo build --release
 
 The binary is built at `target/release/cubit.exe`.
 
-## MCP Configuration
+## MCP Configuration (Recommended)
+
+> **Prefer the MCP server (`cubit mcp`) over CLI invocations whenever your agent supports MCP.** Running `cubit.exe` from a shell pays per-call process and shell startup overhead (often 3-4 seconds on Windows PowerShell) even when Cubit finishes in `<1 ms`. Keeping `cubit mcp` connected over stdio keeps the `CubitEngine`, DXGI surface, UIA handle cache, and guardrails hot in-process for ~1-5 ms tool round-trips.
+>
+> For a dedicated AI-agent playbook covering MCP-first patterns, guardrail locking, event-driven `watch` presets, and local reflex rules, see [AgentUsage.md](AgentUsage.md).
 
 ```json
 {
@@ -55,6 +59,23 @@ The binary is built at `target/release/cubit.exe`.
     "cubit": {
       "command": "F:\\GitHub\\Cubit\\target\\release\\cubit.exe",
       "args": ["mcp"]
+    }
+  }
+}
+```
+
+For strict per-window isolation, pass startup guardrail flags directly in `args` (and optionally `--also-serve-pipe` to share the same warm engine with CLI scripts):
+
+```json
+{
+  "mcpServers": {
+    "cubit": {
+      "command": "F:\\GitHub\\Cubit\\target\\release\\cubit.exe",
+      "args": [
+        "mcp",
+        "--titles", "MyTargetApp",
+        "--lock-guardrails"
+      ]
     }
   }
 }
@@ -73,7 +94,7 @@ The binary is built at `target/release/cubit.exe`.
 | `capture_burst` | Multi-frame sequence capture with `frame_skip`, `interval_ms`, change-only filtering, and timestamped `contact_sheet` packing |
 | `act` | Execute one or more input/UIA actions without screenshot capture |
 | `wait_for` | High-frequency local Rust predicate wait (`visual_change`, `visual_settle`, `uia_element`, `window`, `ocr_text`, `pixel_color`) |
-| `watch` | Condition-gated local watcher with optional `initial_actions` and sub-15 ms `reflex_rules`: polls ROI changes at <0.1 ms DXGI idle cost, runs differential strip OCR only on dirty frames, fires local emergency reflexes automatically, and wakes the agent on matching `wake_on_contains` patterns |
+| `watch` | Condition-gated local watcher (up to 300s `max_wait_ms`) with optional `initial_actions`, event-driven `uia_value_source` (or zero-alloc DXGI + differential OCR), post-action wake filters (`post_wake_on_contains`, `post_wake_urgent_on_contains`, `post_wake_count`, `post_wake_ignore_echo`), `skip_actions_on_backlog_wake`, and sub-15 ms stateful `reflex_rules` |
 | `list_windows` | Physical monitor topology (DPI, rects) + Z-ordered windows (DWM bounds, hung and UIPI status) |
 | `inspect_element` | Deep UIA property, pattern, parent-chain, and child dump for an `@eN` ref or physical `(x, y)` point |
 | `ocr` | Native Windows WinRT OCR returning exact screen bounding boxes per word and line |
@@ -109,7 +130,10 @@ cubit step --workspace --diff --visual-audit '[{"action":"hover","target":"@e4",
 # Ultra-low-latency background terminal/canvas step with DPI-invariant crop, prompt-sentinel early exit, and differential OCR
 cubit step --target hwnd:0x123456 --ocr --ocr-diff --ocr-crop-norm 0.011,0.150,0.964,0.729 --no-uia --no-image --min-settle-ms 45 --stop-ocr "Ready>" --set "@e18=status" --invoke "@e19"
 
-# Condition-gated local watcher with initial action, differential OCR streaming, and sub-15ms emergency reflex
+# Condition-gated local watcher with event-driven UIA ValuePattern, reusable JSON preset, post-action wake filters, and stateful sub-15ms reflexes
+cubit watch --target hwnd:0x123456 --uia-value "App.Output" --rules-file preset.json --set-line "App.Input=run" --post-wake "Ready>" --post-wake-any "ERROR:" --post-wake-count 3 --post-wake-ignore-echo --skip-actions-on-backlog-wake --max-wait-ms 60000
+
+# Condition-gated local watcher with differential OCR streaming and emergency reflex
 cubit watch --target hwnd:0x123456 --ocr-crop-norm 0.011,0.150,0.964,0.729 --set "@e18=run" --invoke "@e19" --wake "Finished" --wake "Error" --reflex-match "CRITICAL" --reflex-set "@e18=abort" --reflex-invoke "@e19" --max-wait-ms 20000
 
 # Arm the daemon's retroactive pre-failure Flight Recorder and dump a replay contact sheet on anomaly
