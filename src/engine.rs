@@ -1729,10 +1729,20 @@ impl CubitEngine {
 
     /// Executes a batch of actions sequentially without capturing a final screenshot.
     pub fn execute_actions(&self, actions: &[Action]) -> Vec<ActionOutcome> {
+        self.execute_actions_with_target(actions, None)
+    }
+
+    /// Executes a batch of actions sequentially with an optional target HWND context
+    /// (used for name-based UIA pattern resolution when a `@eN` ref is not supplied).
+    pub fn execute_actions_with_target(
+        &self,
+        actions: &[Action],
+        target_hwnd: Option<u64>,
+    ) -> Vec<ActionOutcome> {
         let mut outcomes = Vec::with_capacity(actions.len());
         for (index, act) in actions.iter().enumerate() {
             let t0 = Instant::now();
-            let outcome = self.execute_single_action(index, act, t0);
+            let outcome = self.execute_single_action(index, act, t0, target_hwnd);
             let ok = outcome.ok;
             outcomes.push(outcome);
             if !ok {
@@ -1743,7 +1753,13 @@ impl CubitEngine {
         outcomes
     }
 
-    fn execute_single_action(&self, index: usize, act: &Action, t0: Instant) -> ActionOutcome {
+    fn execute_single_action(
+        &self,
+        index: usize,
+        act: &Action,
+        t0: Instant,
+        target_hwnd: Option<u64>,
+    ) -> ActionOutcome {
         let finish = |name: &str,
                       res: Result<(Option<Point>, Option<String>)>|
          -> ActionOutcome {
@@ -2157,22 +2173,41 @@ impl CubitEngine {
                 Ok((None, Some(msg)))
             })()),
             Action::UiaSetValue { ref_id, value } => finish("uia_set_value", (|| {
-                let hwnd = self.resolve_ref_hwnd(ref_id)?;
+                let is_ref = ref_id.starts_with('@');
+                let hwnd = if is_ref {
+                    self.resolve_ref_hwnd(ref_id)?
+                } else {
+                    target_hwnd.ok_or_else(|| {
+                        anyhow!("Name-based uia_set_value '{ref_id}' requires a --target window")
+                    })?
+                };
                 let cfg = self.input.enforce_window_authorized(hwnd, "uia_set_value")?;
                 if cfg.dry_run {
                     return Ok((None, Some(format!("dry_run: uia_set_value {ref_id}"))));
                 }
-                if let Some(res) = self.win32_fast.try_native_set_value(ref_id, value) {
-                    return Ok((None, Some(res?)));
+                if is_ref {
+                    if let Some(res) = self.win32_fast.try_native_set_value(ref_id, value) {
+                        return Ok((None, Some(res?)));
+                    }
+                    let msg = self.uia.execute_pattern(
+                        UiaPatternAction::SetValue {
+                            ref_id: ref_id.clone(),
+                            value: value.clone(),
+                        },
+                        600,
+                    )?;
+                    Ok((None, Some(msg)))
+                } else {
+                    let msg = self.uia.execute_pattern(
+                        UiaPatternAction::SetValueByName {
+                            root_hwnd: hwnd,
+                            name_contains: ref_id.clone(),
+                            value: value.clone(),
+                        },
+                        600,
+                    )?;
+                    Ok((None, Some(msg)))
                 }
-                let msg = self.uia.execute_pattern(
-                    UiaPatternAction::SetValue {
-                        ref_id: ref_id.clone(),
-                        value: value.clone(),
-                    },
-                    600,
-                )?;
-                Ok((None, Some(msg)))
             })()),
             Action::UiaToggle { ref_id } => finish("uia_toggle", (|| {
                 let hwnd = self.resolve_ref_hwnd(ref_id)?;
@@ -2842,7 +2877,7 @@ impl CubitEngine {
         let initial_actions = if req.initial_actions.is_empty() {
             Vec::new()
         } else {
-            self.execute_actions(&req.initial_actions)
+            self.execute_actions_with_target(&req.initial_actions, Some(target_hwnd))
         };
         let actions_us = elapsed_us(t_act);
 
@@ -3322,7 +3357,9 @@ impl CubitEngine {
             if had_prior_baseline {
                 // Separate inter-turn backlog from post-action fresh output:
                 // - Always surface backlog lines in `accumulated_diff_lines`.
-                // - When `initial_actions` is empty, wake immediately if backlog matches a wake pattern.
+                // - Always evaluate `wake_needles` against unseen backlog (unless `--fresh` /
+                //   `reset_baseline` was set); if matched, execute any `initial_actions` first
+                //   and return immediately so inter-turn wake events are never missed.
                 // - Never fire `reflex_rules` on stale pre-action backlog!
                 let backlog = extract_exact_text_diff_lines(&cur_known_lines, &pre_lines);
                 last_hash = h;
@@ -3332,31 +3369,37 @@ impl CubitEngine {
                     .insert((target_hwnd, node_name.clone()), cur_known_lines.clone());
                 if !backlog.is_empty() {
                     accumulated_diff_lines.extend(backlog.iter().cloned());
-                    if req.initial_actions.is_empty() {
-                        for line in &backlog {
-                            let low = line.to_ascii_lowercase();
-                            for (orig, needle) in &wake_needles {
-                                if low.contains(needle.as_str()) {
-                                    return Ok(WatchResult {
-                                        matched: true,
-                                        idle_timed_out: false,
-                                        matched_pattern: Some(orig.clone()),
-                                        reflex_triggered: None,
-                                        initial_actions: Vec::new(),
-                                        reflex_actions: Vec::new(),
-                                        reflex_history: Vec::new(),
-                                        elapsed_us: elapsed_us(total_start),
-                                        actions_us: 0,
-                                        total_cap_us: 0,
-                                        total_ocr_us: total_uia_us,
-                                        ocr_runs: uia_reads,
-                                        frames_polled: 1,
-                                        accumulated_diff_lines,
-                                        last_ocr_fast_path: Some("uia_value_event".to_string()),
-                                    });
-                                }
-                            }
-                        }
+                    let backlog_wake = backlog.iter().find_map(|line| {
+                        let low = line.to_ascii_lowercase();
+                        wake_needles.iter().find_map(|(orig, needle)| {
+                            low.contains(needle.as_str()).then(|| orig.clone())
+                        })
+                    });
+                    if let Some(matched_pat) = backlog_wake {
+                        let t_act = Instant::now();
+                        let initial_actions = if req.initial_actions.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.execute_actions_with_target(&req.initial_actions, Some(target_hwnd))
+                        };
+                        let actions_us = elapsed_us(t_act);
+                        return Ok(WatchResult {
+                            matched: true,
+                            idle_timed_out: false,
+                            matched_pattern: Some(matched_pat),
+                            reflex_triggered: None,
+                            initial_actions,
+                            reflex_actions: Vec::new(),
+                            reflex_history: Vec::new(),
+                            elapsed_us: elapsed_us(total_start),
+                            actions_us,
+                            total_cap_us: 0,
+                            total_ocr_us: total_uia_us,
+                            ocr_runs: uia_reads,
+                            frames_polled: 1,
+                            accumulated_diff_lines,
+                            last_ocr_fast_path: Some("uia_value_event".to_string()),
+                        });
                     }
                 }
             } else {
@@ -3395,7 +3438,7 @@ impl CubitEngine {
         let initial_actions = if req.initial_actions.is_empty() {
             Vec::new()
         } else {
-            self.execute_actions(&req.initial_actions)
+            self.execute_actions_with_target(&req.initial_actions, Some(target_hwnd))
         };
         let actions_us = elapsed_us(t_act);
 
@@ -3506,7 +3549,8 @@ impl CubitEngine {
                 ) {
                     WatchFrameDecision::StopReflex { rule_idx, line } => {
                         let rule = &req.reflex_rules[rule_idx];
-                        let reflex_actions = self.execute_actions(&rule.actions);
+                        let reflex_actions =
+                            self.execute_actions_with_target(&rule.actions, Some(target_hwnd));
                         reflex_fire_counts[rule_idx] += 1;
                         reflex_last_fired[rule_idx] = Some(Instant::now());
                         reflex_history.push(ReflexTriggerEvent {
@@ -3598,7 +3642,8 @@ impl CubitEngine {
                     WatchFrameDecision::ContinueReflexes(hits) => {
                         for (rule_idx, line) in hits {
                             let rule = &req.reflex_rules[rule_idx];
-                            let reflex_actions = self.execute_actions(&rule.actions);
+                            let reflex_actions =
+                                self.execute_actions_with_target(&rule.actions, Some(target_hwnd));
                             reflex_fire_counts[rule_idx] += 1;
                             reflex_last_fired[rule_idx] = Some(Instant::now());
                             last_new_line_at = Instant::now();
@@ -3914,7 +3959,7 @@ impl CubitEngine {
         };
 
         let t_act = Instant::now();
-        let actions = self.execute_actions(&req.actions);
+        let actions = self.execute_actions_with_target(&req.actions, Some(target_hwnd));
         let actions_us = elapsed_us(t_act);
 
         let extract_only_roi = !req.observe.include_image && eff_crop.is_some();

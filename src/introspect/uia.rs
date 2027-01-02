@@ -65,6 +65,11 @@ pub struct UiaQueryOptions {
 pub enum UiaPatternAction {
     Invoke { ref_id: String },
     SetValue { ref_id: String, value: String },
+    SetValueByName {
+        root_hwnd: u64,
+        name_contains: String,
+        value: String,
+    },
     Toggle { ref_id: String },
     Select { ref_id: String },
     Expand { ref_id: String, expand: bool },
@@ -711,7 +716,7 @@ impl UiaWorkerState {
             } else {
                 self.generations.push_back((generation, ref_map));
             }
-        } else {
+        } else if !ref_map.is_empty() {
             self.generations.push_back((generation, ref_map));
             while self.generations.len() > 4 {
                 self.generations.pop_front();
@@ -849,6 +854,57 @@ impl UiaWorkerState {
                     pat.SetValue(&bstr)?;
                     c.value_pattern = Some(pat);
                     Ok(format!("SetValue on {} \"{}\"", ref_id, c.node.name))
+                }
+                UiaPatternAction::SetValueByName {
+                    root_hwnd,
+                    name_contains,
+                    value,
+                } => {
+                    let try_set = |st: &mut Self, key: &str| -> Result<String> {
+                        let c = st
+                            .lookup_cached_ref_mut(key)
+                            .ok_or_else(|| anyhow!("Matched ref '{key}' missing from cache"))?;
+                        let bstr = BSTR::from(value.as_str());
+                        if let Some(ref pat) = c.value_pattern {
+                            if pat.SetValue(&bstr).is_ok() {
+                                return Ok(format!("SetValue on {} \"{}\"", key, c.node.name));
+                            }
+                            c.value_pattern = None;
+                        }
+                        let pat: IUIAutomationValuePattern = c
+                            .element
+                            .GetCurrentPatternAs(UIA_ValuePatternId)
+                            .map_err(|e| {
+                                anyhow!("Element '{key}' does not support ValuePattern: {e}")
+                            })?;
+                        pat.SetValue(&bstr)?;
+                        c.value_pattern = Some(pat);
+                        Ok(format!("SetValue on {} \"{}\"", key, c.node.name))
+                    };
+                    let key =
+                        self.resolve_value_cached_key(None, *root_hwnd, Some(name_contains))?;
+                    match try_set(self, &key) {
+                        Ok(msg) => Ok(msg),
+                        Err(_) => {
+                            // UIA tree may have re-indexed or the cached COM handle may be stale;
+                            // refresh `root_hwnd` once and retry by name.
+                            let _ = self.snapshot(&UiaQueryOptions {
+                                root_hwnd: *root_hwnd,
+                                max_depth: 10,
+                                max_nodes: 350,
+                                budget_ms: 250,
+                                include_offscreen: false,
+                                start_ref_index: 1,
+                                merge_generation: false,
+                            })?;
+                            let fresh_key = self.resolve_value_cached_key(
+                                None,
+                                *root_hwnd,
+                                Some(name_contains),
+                            )?;
+                            try_set(self, &fresh_key)
+                        }
+                    }
                 }
                 UiaPatternAction::Toggle { ref_id } => {
                     let c = self
@@ -1049,29 +1105,33 @@ impl UiaWorkerState {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("read_value requires either ref_id or name_contains"))?;
 
-        // Fast path: match against the latest cached generation (~0.3ms, zero tree walk!).
+        // Fast path: match against recent cached generations newest-first (~0.3ms, zero tree walk!).
         let find_matching_key = |gens: &VecDeque<(u64, HashMap<String, CachedRef>)>| -> Option<String> {
-            let (_, map) = gens.back()?;
-            let mut best: Option<(&String, bool)> = None;
-            for (k, v) in map {
-                if root_hwnd != 0 && v.node.hwnd != root_hwnd {
-                    continue;
-                }
-                if !v.node.patterns.iter().any(|p| p == "value") {
-                    continue;
-                }
-                let name_low = v.node.name.to_ascii_lowercase();
-                if name_low.contains(&needle) {
-                    let exact = name_low == needle;
-                    if exact {
-                        return Some(k.clone());
+            let mut best: Option<(String, bool)> = None;
+            for (_, map) in gens.iter().rev() {
+                for (k, v) in map {
+                    if root_hwnd != 0 && v.node.hwnd != root_hwnd {
+                        continue;
                     }
-                    if best.is_none() {
-                        best = Some((k, false));
+                    if !v.node.patterns.iter().any(|p| p == "value") {
+                        continue;
                     }
+                    let name_low = v.node.name.to_ascii_lowercase();
+                    if name_low.contains(&needle) {
+                        let exact = name_low == needle;
+                        if exact {
+                            return Some(k.clone());
+                        }
+                        if best.is_none() {
+                            best = Some((k.clone(), false));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
                 }
             }
-            best.map(|(k, _)| k.clone())
+            best.map(|(k, _)| k)
         };
 
         let matched_key = match find_matching_key(&self.generations) {
@@ -1082,7 +1142,7 @@ impl UiaWorkerState {
                     root_hwnd,
                     max_depth: 10,
                     max_nodes: 350,
-                    budget_ms: 80,
+                    budget_ms: 250,
                     include_offscreen: false,
                     start_ref_index: 1,
                     merge_generation: false,
